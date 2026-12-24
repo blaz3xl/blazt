@@ -1,0 +1,17 @@
+[Unit]
+Description=blazt: grupos de memoria para los chats y sus pruebas
+
+[Service]
+Type=notify
+ExecStart=%h/.local/lib/blazt/blaztd --ancla
+Slice=app.slice
+Delegate=cpu memory pids
+DelegateSubgroup=ancla
+# Dentro viven los chats: pararlo o reiniciarlo nunca los mata.
+KillMode=process
+OOMPolicy=continue
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=default.target

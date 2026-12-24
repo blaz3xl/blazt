@@ -1,0 +1,18 @@
+[Unit]
+Description=blazt: guardián de memoria (cola, pausas y paradas)
+Wants=blazt.service
+After=blazt.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=%h/.local/lib/blazt/blaztd
+Slice=session.slice
+Restart=always
+RestartSec=1
+WatchdogSec=30
+OOMScoreAdjust=100
+ManagedOOMPreference=omit
+
+[Install]
+WantedBy=default.target
