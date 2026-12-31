@@ -361,7 +361,12 @@ class SinTelegram(Banco):
         self.pulsa("Telegram"); e(lambda: "gasta tokens" in self.panel(), que="avisa de que un chat gasta"); print("\n" + self.panel()); self.pulsa("Que me ayude un chat"); e(lambda: re.search(r"soy claude --session-id [\w-]+ --model sonnet Ayúdame a conectar blazt con mi Telegram\.", self.chat().replace("\n", "")), que="abre un chat con el encargo")
 
         # a mano: una ventana encima del chat, donde la clave no se ve
-        time.sleep(.5); del self.sale[:]; self.pulsa("Telegram"); e(lambda: "Hacerlo yo" in self.panel()); self.pulsa("Hacerlo yo"); e(lambda: self.menu("@BotFather") and self.menu("Clave:"), que="abre la ventana"); self.escribe("mala\r"); e(lambda: self.menu("Esa clave no vale"))
+        def abre(): time.sleep(.5); del self.sale[:]; self.pulsa("Telegram"); e(lambda: "Hacerlo yo" in self.panel()); self.pulsa("Hacerlo yo"); e(lambda: self.menu("@BotFather") and self.menu("Clave:") and self.menu("✕ Cerrar (Esc)"), que="abre la ventana")
+        def cerrada(que): e(lambda: not subprocess.run(["pgrep", "-f", f"{B} telegram conecta|{RAIZ}/build/telegram.sh"], capture_output=True).stdout, 6, que); self.assertEqual([x for x in os.listdir(os.path.dirname(f)) if x.startswith("telegram")], [], "y no deja nada a medias"); self.assertRegex(self.panel(), r"Telegram +configurar")
+        abre(); self.escribe("\x1b[A"); self.clic(60, 20); time.sleep(.4); self.escribe("\x1b"); cerrada("Esc la cierra; una flecha o un clic en otro sitio, no")
+        abre(); self.clic(97, 10); cerrada("y el botón también")
+        abre(); self.escribe(clave + "\r"); e(lambda: re.search(r"este número: \d{8}\b", limpio())); time.sleep(.5); self.escribe("\x1b"); cerrada("también mientras espera el número, y nadie se queda escuchando al bot")
+        abre(); self.escribe("mala\r"); e(lambda: self.menu("Esa clave no vale"))
         self.escribe(clave + "\r"); e(lambda: re.search(r"este número: \d{8}\b", limpio()) and self.menu("@prueba_bot"), que="la comprueba y da un número"); n = re.search(r"este número: (\d{8})", limpio())[1]; self.assertNotIn(clave[:12], limpio()); self.assertFalse(os.path.exists(f))
         u = lambda i, t, quien, tipo="private": dict(update_id=i, message=dict(message_id=i, date=int(time.time()), text=t, chat=dict(id=quien, type=tipo)))
         with open(f"{self.d}/e.json", "w") as x: json.dump([u(1, n, 666, "group"), u(2, "hola", 777), u(3, n, 4242)], x)

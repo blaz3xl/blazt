@@ -2,7 +2,7 @@
 
 La clave del bot la pone un guion (~/.config/blazt/telegram), que puede ser el que trae blazt o uno tuyo. Y nunca reenvía por su cuenta lo que dice un chat, que
 podría llevar datos privados: lo que te llega lo escribe el propio agente."""
-import fcntl, json, os, re, shlex, signal, subprocess, sys, tempfile, time
+import fcntl, json, os, re, select, shlex, signal, subprocess, sys, tempfile, time
 from . import chats as ch, continua as co, cuota as cu
 from .base import BLAZT, CASA, ESTADO, L, LIB, RUN, escribe, lee, lee_json
 from . import terminal as tm
@@ -26,11 +26,11 @@ def _campos(**c):
     return "".join(f'data-urlencode = "{k}={(v if isinstance(v, str) else json.dumps(v)).translate(_ESCAPA)}"\n' for k, v in c.items()).encode(errors="replace")
 
 
-def api(metodo, **campos):
-    """Lo que contesta Telegram. Si no quiere o no hay red, OSError con el motivo."""
+def api(metodo, ventana=None, **campos):
+    """Lo que contesta Telegram. Si no quiere o no hay red, OSError con el motivo. Con la ventana de conectarlo abierta, la atiende mientras espera."""
     for _ in range(4):
-        r = subprocess.run([GUION, metodo], input=_campos(**campos), capture_output=True).stdout.decode(errors="replace")
-        try: d = json.loads(r.partition("\n")[2])
+        o, c = [GUION, metodo], _campos(**campos); r = ventana.espera(o, c) if ventana else subprocess.run(o, input=c, capture_output=True).stdout
+        try: d = json.loads(r.decode(errors="replace").partition("\n")[2])
         except ValueError: raise OSError(L("Telegram no contesta", "Telegram does not answer")) from None
         if d.get("ok"): return d["result"]
         if d.get("error_code") != 429: break
@@ -190,7 +190,8 @@ def conecta():
     """La clave la escribes tú, en una ventana. Si lo lanza el panel o un agente, se abre encima del chat y a ellos solo les dice cómo ha ido."""
     if os.path.exists(GUION) and lee(GUION) != lee(f"{LIB}/telegram.sh"): print(L(f"Ya tienes un guion propio en {GUION}: no lo toco.", f"You already have your own script in {GUION}: I leave it alone.")); return 1
     if sys.stdin.isatty():
-        try: return _pasos()
+        try:
+            with _Ventana() as v: return _pasos(v)
         except (EOFError, KeyboardInterrupt): return 1
         finally: os.path.exists(CLAVE + ".nueva") and os.remove(CLAVE + ".nueva")
     c = tmux("list-clients", "-t", "=blazt", "-F", "#{client_activity} #{client_name}", ok=False).split()
@@ -199,32 +200,82 @@ def conecta():
     print(L("Conectado: el botón de Telegram ya está en el panel.", "Connected: the Telegram button is in the panel now.") if not r else L("No se ha conectado: el usuario ha cerrado la ventana o algo ha fallado. Pregúntale qué le ha salido.", "Not connected: the user closed the window or something failed. Ask them what they saw.")); return r
 
 
-def _pasos():
-    import getpass, secrets
+class _Ventana:
+    """Donde se conecta. Se puede cerrar en cualquier momento, también mientras espera: con Esc, con Ctrl+C o pulsando «✕ Cerrar», y las tres
+    cosas salen como KeyboardInterrupt."""
+    def __enter__(self):
+        import termios, tty
+        self.antes = termios.tcgetattr(0); tty.setcbreak(0); b = L("✕ Cerrar (Esc)", "✕ Close (Esc)"); self.x = max(1, os.get_terminal_size(0).columns - len(b) - 1)
+        print(f"\x1b[?1049h\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[1;{self.x}H\x1b[7m {b} \x1b[0m\x1b[3r\x1b[3;1H", end="", flush=True); return self      # lo demás se desplaza por debajo del botón
+
+    def __exit__(self, *_):
+        import termios
+        print("\x1b[r\x1b[?1006l\x1b[?1000l\x1b[?1049l", end="", flush=True); termios.tcsetattr(0, termios.TCSAFLUSH, self.antes)
+
+    def teclas(self):
+        """Lo que se acaba de teclear o pegar, sin las teclas que aquí no hacen nada."""
+        def quita(m):
+            if m[1] == b"0" and int(m[3]) < 3 and m[4] == b"M" and int(m[2]) >= self.x: raise KeyboardInterrupt
+            return b""
+        if not (b := os.read(0, 4096)): raise EOFError
+        while re.search(rb"\x1b(\[[\d;<?]*)?$", b) and select.select([0], [], [], .05)[0]: b += os.read(0, 4096)      # una flecha o un clic pueden llegar en dos trozos; Esc llega solo
+        b = re.sub(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])|\x1b\[[\d;?]*[@-~]|\x1bO.", quita, b)
+        if b"\x1b" in b: raise KeyboardInterrupt
+        return b.decode(errors="ignore")
+
+    def linea(self):
+        """Lo que se escribe hasta Intro, sin enseñarlo."""
+        t = ""
+        while True:
+            for c in self.teclas():
+                if c in "\r\n": return t.strip()
+                if c == "\x04": raise EOFError
+                t = "" if c == "\x15" else t[:-1] if c in "\x7f\b" else t + c
+
+    def espera(self, orden, entrada):
+        """Lo que contesta esa orden. Si se cierra la ventana a media espera, se la lleva por delante: nadie se queda escuchando al bot."""
+        p = subprocess.Popen(orden, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); r = b""
+        try:
+            try: p.stdin.write(entrada); p.stdin.close()
+            except OSError: pass
+            while True:
+                if p.stdout in select.select([0, p.stdout], [], [])[0]:
+                    if not (b := os.read(p.stdout.fileno(), 65536)): return r
+                    r += b
+                else: self.teclas()
+        except BaseException: os.killpg(p.pid, signal.SIGTERM); raise
+        finally: p.stdout.close(); p.wait()
+
+
+def _pasos(v):
+    import secrets
     global GUION
     suyo, GUION = GUION, f"{LIB}/telegram.sh"; os.environ["BLAZT_CLAVE"] = CLAVE + ".nueva"; p = lambda *t: print(*("  " + x for x in t), sep="\n", flush=True)
-    p("", L("1. En Telegram, abre @BotFather, envíale /newbot y contesta a lo que te pida.", "1. On Telegram, open @BotFather, send it /newbot and answer what it asks."), L("   Te dará una clave. Pégala aquí y pulsa Intro. No se ve al pegarla.", "   It will give you a key. Paste it here and press Enter. It is not shown."), "")
+    p("", L("1. En Telegram, abre @BotFather, envíale /newbot y responde a lo que pida.", "1. On Telegram, open @BotFather, send it /newbot and answer what it asks."), L("   Te dará una clave. Pégala aquí y pulsa Intro. No se ve al pegarla.", "   It will give you a key. Paste it here and press Enter. It is not shown."), "")
     while True:
-        clave = getpass.getpass("     " + L("Clave: ", "Key: ")).strip()
+        print("     " + L("Clave: ", "Key: "), end="", flush=True); clave = v.linea(); print()
         if not clave: return 1
         escribe(CLAVE + ".nueva", clave + "\n\n")
-        try: bot = api("getMe")["username"] if re.fullmatch(r"\d+:[\w-]{20,}", clave) else ""
+        try: bot = api("getMe", v)["username"] if re.fullmatch(r"\d+:[\w-]{20,}", clave) else ""
         except OSError as e: bot = "" if re.search("Unauthorized|Not Found", str(e)) else p(f"   {e}.", "")
         if bot: break
         if bot == "": p(L("   Esa clave no vale. Cópiala entera, con los números y los dos puntos.", "   That key is not valid. Copy it whole, with the numbers and the colon."), "")
     n, sig, chat = str(secrets.randbelow(9 * 10**7) + 10**7), 0, None; fin = time.time() + 900
     p(L(f"   Tu bot es @{bot}.", f"   Your bot is @{bot}."), "", L(f"2. Abre t.me/{bot}, pulsa «Iniciar» y envíale este número: \x1b[1m{n}\x1b[0m", f"2. Open t.me/{bot}, press “Start” and send it this number: \x1b[1m{n}\x1b[0m"), L("   Así sabe cuál es tu chat y no hace caso de nadie más. Esperando…", "   That is how it learns which chat is yours and ignores anyone else. Waiting…"))
     while chat is None and time.time() < fin:
-        try: v = api("getUpdates", offset=sig, timeout=25, allowed_updates=["message"])
+        try: us = api("getUpdates", v, offset=sig, timeout=25, allowed_updates=["message"])
         except OSError as e: p("", L("   Ese bot ya lo lee otro programa. Crea uno que sea solo para blazt.", "   Another program already reads that bot. Create one just for blazt.") if "Conflict" in str(e) else f"   {e}."); break
-        for u in v:
+        for u in us:
             m = u.get("message") or {}; c = m.get("chat") or {}; sig = u["update_id"] + 1
             if c.get("type") == "private" and (m.get("text") or "").strip() == n: chat = c["id"]
-    if chat is None: p("", L("   No se ha conectado. Pulsa Intro para cerrar.", "   Not connected. Press Enter to close.")); input(); return 1
+    if chat is None: p("", L("   No se ha conectado. Pulsa Intro para cerrar.", "   Not connected. Press Enter to close.")); v.linea(); return 1
     escribe(CLAVE, f"{clave}\n{chat}\n"); escribe(suyo, lee(GUION), 0o700); del os.environ["BLAZT_CLAVE"]; GUION = suyo
     try: api("getUpdates", offset=sig, timeout=0); api("sendMessage", text=L("blazt ya está conectado. En su panel eliges qué te llega aquí.", "blazt is connected. In its panel you choose what reaches you here."))
     except OSError: pass
-    p("", L("3. Conectado. En el panel, pulsa «Telegram» para elegir qué te llega.", "3. Connected. In the panel, click “Telegram” to choose what you get."), L("   Pulsa Intro para cerrar.", "   Press Enter to close.")); input(); return 0
+    p("", L("3. Conectado. En el panel, pulsa «Telegram» para elegir qué te llega.", "3. Connected. In the panel, click “Telegram” to choose what you get."), L("   Pulsa Intro para cerrar.", "   Press Enter to close."))
+    try: v.linea()
+    except (EOFError, KeyboardInterrupt): pass                                        # ya está conectado, se cierre como se cierre
+    return 0
 
 
 # ---------- el botón ----------
