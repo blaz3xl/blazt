@@ -121,11 +121,18 @@ def ventanas(v):
     return {k: [round(x.get("utilization") or 0), int(datetime.datetime.fromisoformat(x["resets_at"]).timestamp())] for k, n in (("cinco", "five_hour"), ("semana", "seven_day")) if (x := v.get(n) or {}).get("resets_at")}
 
 
+def carpeta_de_fiar():
+    """Dónde abrir Claude Code sin que pregunte «¿Te fías de esta carpeta?», que no le toca contestar a blazt: una que ya hayas aceptado, mejor
+    la de un chat abierto. La personal no vale: ahí lo pregunta cada vez. Si no hay ninguna, la de un chat o la personal."""
+    si = [d for d, x in ((lee_json(AJUSTES) or {}).get("projects") or {}).items() if x.get("hasTrustDialogAccepted") and d != CASA and os.path.isdir(d)]
+    v = [v["cwd"] for v in ch.vivos() if v["cli"] == "claude" and os.path.isdir(v["cwd"])]; return next((d for d in v if d in si), (si or v or [CASA])[0])
+
+
 def pantalla_de_uso(basta=bool):
     """(correo, datos) de la pantalla «/usage» de Claude Code: la abre donde no se ve, espera la respuesta y la cierra. No gasta cuota. Los
     datos pueden llegar en dos veces: «basta» dice si ya está lo que se busca y, si no, se le dan 8 segundos."""
-    t0, pulsado, z = time.time(), 0, f"={ch.USO}:"; cwd = next((v["cwd"] for v in ch.vivos() if v["cli"] == "claude" and os.path.isdir(v["cwd"])), CASA)
-    tmux("new-session", "-d", "-s", ch.USO, "-x", 110, "-y", 50, "-c", cwd, "exec " + shlex.join(["env", "-u", "CLAUDECODE", "BLAZT_OFF=1", "nice", ch.programa("claude") or "claude", "--name", ch.USO, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']))
+    t0, pulsado, z = time.time(), 0, f"={ch.USO}:"
+    tmux("new-session", "-d", "-s", ch.USO, "-x", 110, "-y", 50, "-c", carpeta_de_fiar(), "exec " + shlex.join(["env", "-u", "CLAUDECODE", "BLAZT_OFF=1", "nice", ch.programa("claude") or "claude", "--name", ch.USO, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']))
     try:
         while time.time() < (pulsado + 15 if pulsado else t0 + 45):
             time.sleep(.5)
