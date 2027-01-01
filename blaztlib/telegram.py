@@ -188,7 +188,7 @@ def guia(): print(GUIA); return 0
 
 def conecta():
     """La clave la escribes tú, en una ventana. Si lo lanza el panel o un agente, se abre encima del chat y a ellos solo les dice cómo ha ido."""
-    if os.path.exists(GUION) and lee(GUION) != lee(f"{LIB}/telegram.sh"): print(L(f"Ya tienes un guion propio en {GUION}: no lo toco.", f"You already have your own script in {GUION}: I leave it alone.")); return 1
+    if os.path.exists(GUION) and lee(GUION) != lee(f"{LIB}/integra/telegram.sh"): print(L(f"Ya tienes un guion propio en {GUION}: no lo toco.", f"You already have your own script in {GUION}: I leave it alone.")); return 1
     if sys.stdin.isatty():
         try:
             with _Ventana() as v: return _pasos(v)
@@ -250,7 +250,7 @@ class _Ventana:
 def _pasos(v):
     import secrets
     global GUION
-    suyo, GUION = GUION, f"{LIB}/telegram.sh"; os.environ["BLAZT_CLAVE"] = CLAVE + ".nueva"; p = lambda *t: print(*("  " + x for x in t), sep="\n", flush=True)
+    suyo, GUION = GUION, f"{LIB}/integra/telegram.sh"; os.environ["BLAZT_CLAVE"] = CLAVE + ".nueva"; p = lambda *t: print(*("  " + x for x in t), sep="\n", flush=True)
     p("", L("1. En Telegram, abre @BotFather, envíale /newbot y responde a lo que pida.", "1. On Telegram, open @BotFather, send it /newbot and answer what it asks."), L("   Te dará una clave. Pégala aquí y pulsa Intro. No se ve al pegarla.", "   It will give you a key. Paste it here and press Enter. It is not shown."), "")
     while True:
         print("     " + L("Clave: ", "Key: "), end="", flush=True); clave = v.linea(); print()

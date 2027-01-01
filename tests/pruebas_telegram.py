@@ -1,11 +1,14 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Telegram con un guion de mentira que apunta lo que se le pide: ni red ni bot de verdad."""
 import io, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from contextlib import redirect_stdout
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CASA = tempfile.mkdtemp(prefix="blazt-tg-", dir=f"/run/user/{os.getuid()}")
-os.environ.update(LC_ALL="es_ES.UTF-8", BLAZT_CASA=CASA, BLAZT_STATE=f"{CASA}/estado", BLAZT_RUN=f"{CASA}/run", BLAZT_TMUX="blazt-prueba-tg"); sys.path.insert(0, f"{RAIZ}/build")
+sys.path.insert(0, RAIZ)
+from blaztlib import windows as w
+T = w.posix(w.entorno()["LOCALAPPDATA"]) + "/blazt/pruebas"; os.makedirs(T, exist_ok=True)      # aparte de lo tuyo, y con un camino corto: ahí va un zócalo
+CASA = tempfile.mkdtemp(prefix="blazt-tg-", dir=T)
+os.environ.update(LC_ALL="es_ES.UTF-8", BLAZT_CASA=CASA, BLAZT_STATE=f"{CASA}/estado", BLAZT_RUN=f"{CASA}/run", BLAZT_TMUX="blazt-prueba-tg"); sys.path.insert(0, f"{RAIZ}")
 from blaztlib import chats as ch, telegram as tg
 
 K = {n: ch.clave("claude", n) for n in ("uno", "dos")}
@@ -36,7 +39,7 @@ class Telegram(unittest.TestCase):
     def test_el_boton_manda(self):
         """Apagado o solo avisando, lo que escriben los chats se queda en el ordenador."""
         for m in ("no", "avisa"): self.modo(m); r, s = self.dice("hola"); self.assertEqual(r, 1); self.assertIn("Díselo aquí", s)
-        self.assertEqual(self.pedido(), []); os.remove(tg.MODO); self.assertEqual(tg.modo(), "no"); os.chmod(tg.GUION, 0o644); self.assertEqual(tg.modo(), "", "sin guion no hay botón")
+        self.assertEqual(self.pedido(), []); os.remove(tg.MODO); self.assertEqual(tg.modo(), "no"); os.remove(tg.GUION); self.assertEqual(tg.modo(), "", "sin guion no hay botón")
 
     def test_cada_chat_en_su_hilo(self):
         tg.pon(["todo"]); p = self.pedido(); self.assertEqual([x[0] for x in p], ["getMe", "setMySettings", "createForumTopic", "createForumTopic"]); self.assertEqual([x[1].get("name") for x in p[2:]], ["tienda: Fotos de la web", "juegos"])

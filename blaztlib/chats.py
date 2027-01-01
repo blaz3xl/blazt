@@ -1,5 +1,6 @@
 """Chats de Claude Code, Codex y OpenCode: cuáles hay abiertos, cuáles quedaron a medias y cómo retomarlos."""
 import datetime, fcntl, glob, hashlib, json, mmap, os, re, shutil, sqlite3, time, uuid
+from . import windows as w
 from .base import CASA, ESTADO, L, escribe, lee, lee_json
 
 NOMBRE = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode"}
@@ -14,35 +15,20 @@ OPC = {"claude": {"--dangerously-skip-permissions": 0, "--allow-dangerously-skip
 PERFILES = [l.split()[:2] for l in lee(f"{CASA}/.config/blazt/perfiles").splitlines() if len(l.split()) > 1 and l[0] != "#"]
 
 
-def arranque(): return lee("/proc/sys/kernel/random/boot_id").strip()
+_ses = None
+def _sesion():
+    global _ses
+    _ses = _ses or w.sesion(); return _ses
+
+
+def arranque(): return _sesion()[0]
 def clave(cli, id_): return hashlib.sha1(f"{cli}:{id_}".encode()).hexdigest()[:10]
 def _frase(si): return {"frase": True} if si else {}                              # lo que hay en «titulo» no es un título: es lo primero o lo último que escribiste
 
 
 # ---------- procesos ----------
-def proceso(pid):
-    """(padre, nombre, arranque, MB), o None si ya no existe."""
-    b = lee(f"/proc/{pid}/stat"); z = b.rfind(")")
-    if z < 0: return None
-    f = b[z + 2:].split(); return int(f[1]), b[b.find("(") + 1:z], f[19], int(f[21]) // 256
-
-
-def procesos(raices=None):
-    """Todos los procesos. Si se dan unas raíces (lo que corre en cada hueco de la terminal), solo los agentes que hay debajo, los de
-    Claude y los ya apuntados, con sus antecesores: cuesta cincuenta veces menos."""
-    if raices is None: return {int(n): p for n in os.listdir("/proc") if n.isdigit() and (p := proceso(n))}
-    ps, baja = {}, list(raices)
-    while baja:
-        pid = baja.pop()
-        if pid in ps or not (p := proceso(pid)): continue
-        ps[pid] = p
-        if not p[1].startswith(tuple(NOMBRE)): baja += map(int, lee(f"/proc/{pid}/task/{pid}/children").split())
-    for pid in [int(n) for f in glob.glob(f"{CASA}/.claude/sessions/*.json") if (n := os.path.basename(f)[:-5]).isdigit()] + [c.get("pid", 0) for c in todos() if c["estado"] == "abierto"]:
-        while pid > 1 and pid not in ps and (p := proceso(pid)): ps[pid] = p; pid = p[0]
-    return ps
-
-
-def linea(pid): return [x for x in lee(f"/proc/{pid}/cmdline").split("\0") if x]
+def procesos(raices=None): return w.procesos()                                    # {pid: (padre, nombre, arranque, MB)}: aquí verlos todos cuesta lo mismo que ver uno
+def linea(pid): return w.parte(w.ficha(pid).get("linea", ""))
 
 
 def ascendientes(pid, ps):
@@ -56,8 +42,7 @@ def _de_proceso(pid, inicio, cli):
     """Proveedor y opciones con que se abrió. No cambian mientras vive el proceso."""
     k = (pid, inicio)
     if k not in _fijo:
-        m = re.search(r"(?:^|\0)ANTHROPIC_BASE_URL=([^\0]*)", lee(f"/proc/{pid}/environ")) if cli == "claude" else None
-        url = m.group(1) if m else ""
+        url = w.ficha(pid, True).get("env", {}).get("ANTHROPIC_BASE_URL", "") if cli == "claude" else ""
         perfil = next((n for n, u in PERFILES if u in url), "")
         a, ops, i = linea(pid), [], 1
         while i < len(a):
@@ -92,12 +77,13 @@ def corte(id_):
     """(cuándo, hasta cuándo, qué ventana) si lo último de la conversación es que se acabó la cuota; si no, None."""
     try:
         ruta = conversacion(id_); st = os.stat(ruta)
-        if _corte.get(id_, (0,))[0] != st.st_mtime_ns:
-            _corte[id_] = (st.st_mtime_ns, None)
+        ya = (st.st_mtime_ns, st.st_size)                                              # el tamaño también: la hora de los archivos va a saltos
+        if _corte.get(id_, (0,))[0] != ya:
+            _corte[id_] = (ya, None)
             with open(ruta, "rb") as f: f.seek(max(0, st.st_size - 262144)); ls = f.read().split(b"\n")
             i = max((i for i, l in enumerate(ls) if b'"type":"assistant"' in l), default=0)       # desde la última respuesta: es ella misma un error, o viene detrás el aviso
             l = next((l for l in ls[i:] if b'"apiError":"usage_limit_reached"' in l or b'"content":"Usage limit reached' in l), None); d = lambda k: (re.search(k, l) or (0, b""))[1].decode()
-            if l: t = datetime.datetime.fromisoformat(d(rb'"timestamp":"([^"]+)"')).timestamp(); _corte[id_] = (st.st_mtime_ns, (t, int(d(rb'"resetsAt":(\d+)') or 0) or _a_las(d(rb'"content":"Usage limit reached([^"]*)"'), t), d(rb'"rateLimitType":"([^"]+)"')))
+            if l: t = datetime.datetime.fromisoformat(d(rb'"timestamp":"([^"]+)"')).timestamp(); _corte[id_] = (ya, (t, int(d(rb'"resetsAt":(\d+)') or 0) or _a_las(d(rb'"content":"Usage limit reached([^"]*)"'), t), d(rb'"rateLimitType":"([^"]+)"')))
         return _corte[id_][1]
     except (OSError, ValueError): return None
 
@@ -113,7 +99,7 @@ def _claude(ps):
         est = "trabaja" if s in OCUPADO else "pregunta" if d.get("waitingFor") or s in ("waiting", "blocked", "needs_input") else "libre"
         c = corte(d["sessionId"]) if est != "trabaja" and not perfil else None         # también si pregunta: el límite puede abrir un menú
         est = "cuota" if c else "trabaja" if s == "shell" else est                   # «shell»: el agente ha acabado, pero dejó algo en marcha
-        yield dict(corte=c, espera=d.get("waitingFor") or "", fondo=s == "shell", cli="claude", id=d["sessionId"], cwd=d.get("cwd") or CASA, titulo=d.get("name") or "", pid=pid, est=est, desde=(d.get("statusUpdatedAt") or 0) / 1000, perfil=perfil, ops=ops)
+        yield dict(corte=c, espera=d.get("waitingFor") or "", fondo=s == "shell", cli="claude", id=d["sessionId"], cwd=w.posix(d.get("cwd") or CASA), titulo=d.get("name") or "", pid=pid, est=est, desde=(d.get("statusUpdatedAt") or 0) / 1000, perfil=perfil, ops=ops)
 
 
 def _base(ruta, sql, *a):
@@ -152,8 +138,8 @@ def _filas(ruta, sql, *a):
 
 
 def _arrancado(ticks):
-    """Hora a la que nació un proceso, a partir de sus tics desde el arranque."""
-    m = re.search(r"^btime (\d+)", lee("/proc/stat"), re.M); return (int(m[1]) if m else 0) + int(ticks) / os.sysconf("SC_CLK_TCK")
+    """Hora a la que nació un proceso."""
+    return w.nacido(ticks)
 
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -167,14 +153,14 @@ def _codex(ps):
         if com != "codex": continue
         a = linea(pid)[1:]
         if {"exec", "app-server", "mcp-server", "e", "review"} & set(a[:2]): continue
-        try: cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError: continue
-        cwd = next((os.path.join(cwd, a[i + 1]) for i, x in enumerate(a[:-1]) if x in ("-C", "--cd")), cwd)
+        cwd = w.posix(w.ficha(pid).get("cwd", ""))
+        if not cwd: continue
+        cwd = next((os.path.join(cwd, w.posix(a[i + 1])) for i, x in enumerate(a[:-1]) if x in ("-C", "--cd")), cwd)
         dado = next((x for x in a if UUID.fullmatch(x)), "") if {"resume", "fork"} & set(a) else ""
         tuis.append(dict(pid=pid, ini=ini, t=_arrancado(ini), cwd=os.path.normpath(cwd), dado=dado, id=""))
     if not tuis: return
     fs = _filas(_codex_base(), f"select * from threads where archived=0 and (updated_at>=? or id in ({','.join('?' * len(tuis))})) order by id desc limit 200", int(min(t["t"] for t in tuis)) - 5, *[t["dado"] for t in tuis])
-    fs = {f["id"]: f for f in fs if f.get("thread_source") in (None, "", "user") and not f.get("agent_path") and f.get("source") != "exec" and (f.get("originator") or "codex-tui") in ("codex-tui", "codex_cli_rs")}
+    fs = {f["id"]: {**f, "cwd": w.posix(f["cwd"]), "rollout_path": w.posix(f["rollout_path"])} for f in fs if f.get("thread_source") in (None, "", "user") and not f.get("agent_path") and f.get("source") != "exec" and (f.get("originator") or "codex-tui") in ("codex-tui", "codex_cli_rs")}
     aqui = arranque(); reg = {c["id"]: c for c in todos() if c["cli"] == "codex" and c.get("arranque") == aqui}; libres = dict(fs); r = []
     def de(i): c = reg.get(i, {}); return 0 if c.get("dudosa") else c.get("pid", 0)           # ventana que la llevaba la última vez; 0 = no se sabe
     for t in tuis:                                                             # seguro: lo dice la orden, o la conversación nació con la ventana
@@ -200,11 +186,11 @@ def _opencode(ps):
         if not com.startswith("opencode"): continue
         a = linea(pid)[1:]
         if otros & set(a[:2]) or ps.get(padre, (0, ""))[1].startswith("opencode"): continue
-        try: cwd = os.readlink(f"/proc/{pid}/cwd")
-        except OSError: continue
+        cwd = w.posix(w.ficha(pid).get("cwd", ""))
+        if not cwd: continue
         dado = next((a[i + 1] for i, x in enumerate(a[:-1]) if x in ("-s", "--session")), ""); ultima = bool({"-c", "--continue"} & set(a))
         q = "select id,title,time_busy,time_idle,time_updated from session_v2 where parent_id is null and time_archived is null and "
-        r = _base(OC, q + "directory=? order by time_updated desc limit 4", cwd)       # solo cuentan las que se han usado desde que se abrió la ventana
+        r = _base(OC, q + "directory in (?,?) order by time_updated desc limit 4", w.nativa(cwd), w.nativa(cwd).replace("\\", "/"))       # solo cuentan las que se han usado desde que se abrió la ventana
         r = [x for x in r if x[0] not in vistos and (x[0] == dado or ultima or (x[4] or 0) / 1000 >= _arrancado(ini) - 2)] or (_base(OC, q + "id=?", dado) if dado else [])
         if not r: continue
         id_, tit, ocu, lib, act = next((x for x in r if x[0] == dado), r[0]); vistos.add(id_)
@@ -249,7 +235,7 @@ class Lista:
 def importa():
     """Primera vez: rescata las conversaciones que estaban en marcha justo antes del último arranque."""
     if os.path.exists(LISTA): return 0
-    m = re.search(r"^btime (\d+)", lee("/proc/stat"), re.M); b = int(m.group(1)) if m else 0
+    b = _sesion()[1]
     r = [c for c in recientes(30) if b - 3600 < c["visto"] < b + 60]
     with Lista() as l:
         for c in reversed(r): l.chats.append({**c, "estado": "dormido", "nota": L("abierto antes del reinicio", "open before the restart"), "desde": c["visto"]})
@@ -294,11 +280,14 @@ def registra(v=None):
 def programa(cli, perfil=""):
     """Cómo se llama a la CLI. Los proveedores alternativos de Claude son funciones de .bashrc."""
     if cli == "claude" and perfil: return None
-    return shutil.which(cli) or next((p for p in (f"{CASA}/.opencode/bin/{cli}", f"{CASA}/.local/bin/{cli}") if os.access(p, os.X_OK)), None)
+    sitios = [w.posix(x) for x in (w.entorno().get("Path") or w.entorno().get("PATH") or "").split(";") if x] + [f"{CASA}/.local/bin", f"{CASA}/.opencode/bin"]
+    if os.environ.get("BLAZT_CASA"): sitios = os.environ["PATH"].split(":")          # en las pruebas, el de mentira
+    return next((f"{d}/{cli}{e}" for e in (".exe", ".cmd") + ("",) * bool(os.environ.get("BLAZT_CASA")) for d in sitios if os.path.isfile(f"{d}/{cli}{e}")), None)
 
 
 def _envuelve(cli, perfil, args):
     p = programa(cli, perfil)
+    if p and p.endswith(".cmd"): return ["/c/Windows/System32/cmd.exe", "/d", "/c", w.nativa(p), *args]         # los que instala npm
     if p: return [p, *args]
     import shlex
     return ["/bin/bash", "-ic", " ".join([cli, *([perfil] if perfil else []), *map(shlex.quote, args)])]
@@ -330,7 +319,7 @@ def _transcrito(f):
     m = re.search(rb'"cwd":"((?:[^"\\]|\\.)*)"', ini) or re.search(rb'"cwd":"((?:[^"\\]|\\.)*)"', fin)
     por = re.findall(rb'"entrypoint":"([\w-]+)"', ini + fin)
     if not m or por and all(x.startswith((b"sdk", b"mcp")) for x in por): return None       # «claude -p»: una tarea suelta, no un chat
-    cwd = json.loads(b'"' + m.group(1) + b'"')
+    cwd = w.posix(json.loads(b'"' + m.group(1) + b'"'))
     for b in (fin, ini):
         for l in reversed(b.split(b"\n")):
             if not tit and re.search(rb'"type":"(custom-title|ai-title|agent-name|summary)"', l[:400] + l[-400:]):
@@ -361,13 +350,13 @@ def recientes(n=30, menos=()):
         if t and t[1]: r.append(dict(cli="claude", id=id_, clave=k, cwd=t[0], titulo=t[1], visto=os.path.getmtime(f), perfil=sabe.get(k, {}).get("perfil", ""), ops=sabe.get(k, {}).get("ops", []), estado="cerrado", **_frase(t[2])))
         if len(r) >= n: break
     q = _base(_codex_base(), "select id,coalesce(nullif(name,''),title),cwd,updated_at,coalesce(name,'')='' from threads where archived=0 and coalesce(source,'')<>'exec' and coalesce(source,'') not like '{%' order by updated_at desc limit ?", n)
-    r += [dict(cli="codex", id=i, clave=clave("codex", i), cwd=c, titulo=(t or "")[:120], visto=u, perfil="", ops=[], estado="cerrado", **_frase(s)) for i, t, c, u, s in q]
+    r += [dict(cli="codex", id=i, clave=clave("codex", i), cwd=w.posix(c), titulo=(t or "")[:120], visto=u, perfil="", ops=[], estado="cerrado", **_frase(s)) for i, t, c, u, s in q]
     q = _base(OC, "select id,title,directory,time_updated from session_v2 where parent_id is null and time_archived is null order by time_updated desc limit ?", n)
-    r += [dict(cli="opencode", id=i, clave=clave("opencode", i), cwd=c, titulo=(t or "")[:120], visto=u / 1000, perfil="", ops=[], estado="cerrado") for i, t, c, u in q]
+    r += [dict(cli="opencode", id=i, clave=clave("opencode", i), cwd=w.posix(c), titulo=(t or "")[:120], visto=u / 1000, perfil="", ops=[], estado="cerrado") for i, t, c, u in q]
     return sorted((x for x in r if x["clave"] not in menos), key=lambda x: -x["visto"])[:n]
 
 
 def carpetas(n=9):
     """Proyectos usados hace poco, para abrir un chat nuevo."""
     v = [c["cwd"] for c in sorted(todos(), key=lambda c: -c.get("visto", 0))] + [c["cwd"] for c in recientes(40)]
-    return [d for d in dict.fromkeys(v) if os.path.isdir(d) and not d.startswith("/tmp")][:n]
+    return [d for d in dict.fromkeys(v) if os.path.isdir(d) and not d.startswith("/tmp") and "/AppData/Local/Temp" not in d][:n]

@@ -14,19 +14,24 @@ Una terminal ligera con todos tus chats de Claude Code, Codex y OpenCode en una 
 
 ## Instalar
 
-Hace falta Linux con systemd y cgroup v2, un compilador de C con la biblioteca de C estática (en Fedora va aparte: `glibc-static`), Python 3.11 o posterior en `/usr/bin` y tmux 3.6. En Ubuntu 26.04:
+**Esta es la edición de Windows 11**, en la rama `windows`. La de Linux está en [`main`](https://github.com/blaz3xl/blazt/tree/main).
 
-    sudo apt install git build-essential tmux python3-gi gir1.2-gtk-3.0
-    git clone https://github.com/blaz3xl/blazt
-    cd blazt
-    make instalar
-    blazt
+No pide permisos de administrador ni compila nada. Lleva sus propias herramientas (tmux, Python y la ventana) en un MSYS2 portátil, unos 400 MB. En PowerShell, con [Git](https://git-scm.com/download/win) instalado:
 
-Si dice que no encuentra `blazt`, abre otra terminal: está en `~/.local/bin`.
+    curl.exe -LO https://github.com/msys2/msys2-installer/releases/download/2026-12-16/msys2-base-x86_64-20261216.sfx.exe
+    .\msys2-base-x86_64-20261216.sfx.exe -y "-o$env:LOCALAPPDATA\blazt"
+    & "$env:LOCALAPPDATA\blazt\msys64\usr\bin\bash.exe" -lc "pacman -Sy --needed --noconfirm python && pacman -U --noconfirm https://repo.msys2.org/msys/x86_64/tmux-3.8.a-1-x86_64.pkg.tar.zst"
+    git clone -b windows https://github.com/blaz3xl/blazt blazt-windows
+    cd blazt-windows
+    .\instalar.cmd
 
-`make instalar` lo pone todo en `~/.local`, arranca el guardián como servicio de tu usuario y lo conecta con los agentes que tengas: una variable en `~/.claude/settings.json`, otra en `~/.codex/config.toml` y un complemento para OpenCode. Guarda copia de cada archivo que cambia en `~/.local/state/blazt/copias`. `blazt desinstalar` lo deshace. Se quedan tu lista de chats, en `~/.local/state/blazt`, y tus ajustes, en `~/.config/blazt`, con la clave de tu bot de Telegram si conectaste uno.
+La versión de tmux va fijada a propósito: el Control inteligente de aplicaciones bloquea los programas que tienen pocos días.
 
-De momento solo está probado en Ubuntu 26.04, con tmux 3.6a y Python 3.14. En Windows solo puede ir dentro de WSL 2, y ahí está sin probar; en macOS no funciona. Lee archivos que Claude Code, Codex y OpenCode guardan para ellos, así que una actualización suya puede romper algo aquí.
+Después, abre **blazt** desde el escritorio, o escribe `blazt` en una terminal nueva si tienes `%USERPROFILE%\.local\bin` en el PATH.
+
+Todo va a `%LOCALAPPDATA%\blazt`, y la configuración de Claude Code, Codex y OpenCode no se toca. `blazt desinstalar` lo quita. De momento solo está probado en un ordenador, con Windows 11 Home.
+
+El resto de esta página está escrito para Linux. Lo que aquí funciona de otra manera (el guardián, los modos de energía, la temperatura, Docker, `sistema/`, actualizar y probar) está en [WINDOWS.md](WINDOWS.md).
 
 ## Uso diario
 

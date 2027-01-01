@@ -1,10 +1,13 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """La cuota, lo que hay escrito en un chat y las medidas del chip. Con archivos inventados, en una carpeta aparte."""
 import json, os, shutil, sys, tempfile, time, unittest
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CASA = tempfile.mkdtemp(prefix="blazt-cuota-", dir=f"/run/user/{os.getuid()}")
-os.environ.update(LC_ALL="es_ES.UTF-8", BLAZT_CASA=CASA, BLAZT_STATE=f"{CASA}/estado", BLAZT_RUN=f"{CASA}/run", BLAZT_PROC=f"{CASA}/proc", BLAZT_SYS=f"{CASA}/sys", BLAZT_TMUX="blazt-prueba-cuota"); sys.path.insert(0, f"{RAIZ}/build")
+sys.path.insert(0, RAIZ)
+from blaztlib import windows as w
+T = w.posix(w.entorno()["LOCALAPPDATA"]) + "/blazt/pruebas"; os.makedirs(T, exist_ok=True)      # aparte de lo tuyo, y con un camino corto: ahí va un zócalo
+CASA = tempfile.mkdtemp(prefix="blazt-cuota-", dir=T)
+os.environ.update(LC_ALL="es_ES.UTF-8", BLAZT_CASA=CASA, BLAZT_STATE=f"{CASA}/estado", BLAZT_RUN=f"{CASA}/run", BLAZT_PROC=f"{CASA}/proc", BLAZT_SYS=f"{CASA}/sys", BLAZT_TMUX="blazt-prueba-cuota"); sys.path.insert(0, f"{RAIZ}")
 from blaztlib import chats as ch, cuota as cu, energia as en, maquina as mq, terminal as tm
 
 AHORA = int(time.time()); UNO, DOS = "uno@ejemplo.com", "dos@ejemplo.com"
@@ -44,7 +47,7 @@ class Cuota(unittest.TestCase):
         """En una carpeta ya aceptada: en las demás, y siempre en la personal, Claude Code pregunta antes y no se llega a ver la cuota."""
         for d in ("una", "otra", "nueva"): os.makedirs(f"{CASA}/{d}")
         abiertos = []; antes = ch.vivos; ch.vivos = lambda: [dict(cli=c, cwd=d) for c, d in abiertos]; self.addCleanup(setattr, ch, "vivos", antes)
-        def fia(*si): self.pon(".claude.json", json.dumps(dict(projects={d: dict(hasTrustDialogAccepted=d in si) for d in (CASA, f"{CASA}/nueva", f"{CASA}/borrada", f"{CASA}/una", f"{CASA}/otra")})))
+        def fia(*si): self.pon(".claude.json", json.dumps(dict(projects={w.nativa(d).replace("\\", "/"): dict(hasTrustDialogAccepted=d in si) for d in (CASA, f"{CASA}/nueva", f"{CASA}/borrada", f"{CASA}/una", f"{CASA}/otra")})))
         self.assertEqual(cu.carpeta_de_fiar(), CASA, "sin ajustes, la personal"); abiertos[:] = [("codex", f"{CASA}/otra"), ("claude", CASA), ("claude", f"{CASA}/nueva")]
         fia(); self.assertEqual(cu.carpeta_de_fiar(), CASA, "sin ninguna aceptada, la de un chat"); fia(CASA, f"{CASA}/borrada", f"{CASA}/una", f"{CASA}/otra"); self.assertEqual(cu.carpeta_de_fiar(), f"{CASA}/una", "ni la personal ni una que ya no existe")
         abiertos.append(("claude", f"{CASA}/otra")); self.assertEqual(cu.carpeta_de_fiar(), f"{CASA}/otra", "mejor la de un chat abierto")
@@ -63,23 +66,23 @@ class Cuota(unittest.TestCase):
             self.assertEqual(tm.escrito(f"antes\n{linea}\nfin"), sale, repr(linea))
 
     def test_chip(self):
-        def cpu(*v): self.pon("proc/stat", "cpu 1 1 1 1 1 1 1 1 0 0\n" + "".join(f"cpu{i} {u} 0 0 {l} 0 0 0 0 0 0\n" for i, u, l in v) + "intr 5\n")
-        for i, n in ((0, 0), (1, 1), (2, 0), (3, 1)): self.pon(f"sys/devices/system/cpu/cpu{i}/topology/core_id", f"{n}\n")
-        self.pon("sys/class/hwmon/hwmon0/name", "nvme\n"); self.pon("sys/class/hwmon/hwmon1/name", "coretemp\n"); self.pon("sys/class/hwmon/hwmon1/temp1_input", "76400\n"); self.pon("sys/class/drm/card1/gt/gt0/rc6_residency_ms", "1000\n")
-        cpu((0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)); c = mq.Chip(); c.mide(); self.assertEqual((c.hilos, c.gpu, c.grados), ([], None, 76))
-        cpu((0, 100, 0), (1, 25, 75), (2, 50, 50), (3, 0, 100)); c.antes = (c.antes[0] - 10, *c.antes[1:]); t = 1000 + 7500; self.pon("sys/class/drm/card1/gt/gt0/rc6_residency_ms", f"{t}\n"); c.mide()
-        self.assertEqual((c.nucleo, c.hilos), ([0, 0, 1, 1], [100, 50, 25, 0]), "los hilos de un mismo núcleo van juntos"); self.assertIn(c.gpu, (25, 26))
+        def cpu(*v): self.pon("proc/stat", "cpu 1 1 1 1\n" + "".join(f"cpu{i} {u} 0 0 {l}\n" for i, u, l in v) + "intr 5\n")
+        antes, w.nucleos = w.nucleos, lambda: {0: 0, 1: 1, 2: 0, 3: 1}; self.addCleanup(setattr, w, "nucleos", antes)
+        cpu((0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)); c = mq.Chip(); c.mide(); self.assertEqual((c.hilos, c.gpu, c.grados), ([], None, None))
+        cpu((0, 100, 0), (1, 25, 75), (2, 50, 50), (3, 0, 100)); c.mide(); self.assertEqual((c.nucleo, c.hilos), ([0, 0, 1, 1], [100, 50, 25, 0]), "los hilos de un mismo núcleo van juntos")
         cpu((0, 100, 100), (1, 25, 175)); c.mide(); self.assertEqual(c.hilos, [0, 0], "si se apagan hilos, no se rompe")
-        shutil.rmtree(f"{CASA}/sys"); c = mq.Chip(); c.mide(); c.mide(); self.assertEqual((c.gpu, c.grados, len(c.hilos)), (None, None, 2), "sin sensores enseña lo que hay")
 
     def test_energia(self):
-        f = "sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"; en.SERVICIO = f"{CASA}/servicio"; self.pon(f, "power\n"); self.assertEqual(en.actual(), "", "sin el servicio que los cambia, no hay botón"); self.pon("servicio", "")
-        for v, p in (("performance", "performance"), ("balance_performance", "balanced"), ("balance_power", "balanced"), ("default", "balanced"), ("power", "power-saver")): self.pon(f, v + "\n"); self.assertEqual(en.actual(), p, v)
-        os.remove(f"{CASA}/{f}"); self.assertEqual(en.actual(), ""); self.pon("sys/firmware/acpi/platform_profile", "low-power\n"); self.assertEqual(en.actual(), "power-saver", "otros ordenadores lo dicen en otro sitio")
-        antes = os.environ["PATH"]; os.environ["PATH"] = f"{CASA}/bin:{antes}"; self.addCleanup(os.environ.update, PATH=antes)
-        def bus(t): self.pon("bin/busctl", "#!/bin/sh\n" + t); os.chmod(f"{CASA}/bin/busctl", 0o755)
-        perfil = lambda n: '{"Profile":{"type":"s","data":"' + n + '"}}'; bus("echo '{\"type\":\"aa{sv}\",\"data\":[" + perfil("power-saver") + "," + perfil("balanced") + "]}'\n"); self.assertEqual(en.hay(), ["power-saver", "balanced"], "solo los que tiene este ordenador"); self.assertEqual(en.pon("balanced"), "")
-        bus("echo 'Failed to set property ActiveProfile on interface x: Access denied' >&2; exit 1\n"); self.assertEqual(en.pon("balanced"), "permiso"); self.assertEqual(en.hay(), list(en.PERFILES)); bus("echo 'Failed to set property ActiveProfile on interface x: Connection timed out' >&2; exit 1\n"); self.assertEqual(en.pon("balanced"), "Connection timed out")
+        """Con un Windows de mentira: probarlo no cambia el tuyo."""
+        class Falso:
+            puesto, deja = en.uuid.UUID(en.MODOS["balanced"]).bytes_le, True
+            def PowerGetActualOverlayScheme(s, b): b.raw = s.puesto; return 0
+            def PowerSetActiveOverlayScheme(s, b):
+                if s.deja: s.puesto = b.raw[:16]
+                return 0 if s.deja else 5
+        antes, en._pw = en._pw, Falso(); self.addCleanup(setattr, en, "_pw", antes); self.assertEqual((en.actual(), en.hay()), ("balanced", list(en.PERFILES)))
+        for p in en.PERFILES: self.assertEqual((en.pon(p), en.actual()), ("", p))
+        en._pw.deja = False; self.assertIn("no deja", en.pon("balanced")); self.assertEqual(en.actual(), "performance"); en._pw = None; self.assertEqual(en.actual(), "", "si este Windows no los tiene, no hay botón")
 
 
 if __name__ == "__main__": unittest.main(verbosity=2, warnings="ignore")
