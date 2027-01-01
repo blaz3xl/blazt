@@ -274,9 +274,13 @@ class Guardian:
             if t.mem > t.pico * 1.05 + 10: t.pico, t.pico_en = t.mem, self.ya
             if t.cpu_en and self.ya > t.cpu_en: t.cpu_pct = int((x - t.cpu) * 100 / (self.ya - t.cpu_en)); t.ocioso_desde = 0 if t.cpu_pct >= 3 else t.ocioso_desde or self.ya
             t.cpu, t.cpu_en = x, self.ya
-            if t.est != "resto" and (t.raiz not in self.ps or self.ps[t.raiz][2] != t.nace): self.acaba(t)
             if not pids: self.suelta(t)
         self.v = [t for t in self.v if t.est != "fuera"]
+
+    def despide(self):
+        """Las que han acabado. Va antes de buscar las nuevas: si una se quedó sin memoria, la siguiente, que puede venir pegada, ya se lo cuenta al agente."""
+        for t in self.v:
+            if t.grupo and t.est != "resto" and (t.raiz not in self.ps or self.ps[t.raiz][2] != t.nace): self.acaba(t)
 
     def acaba(self, t):
         if t.asa: n = w.u32(); w._k.GetExitCodeProcess(w.ptr(t.asa), w.byref(n)); t.salida = n.value
@@ -378,7 +382,7 @@ class Guardian:
         if h != self.hora_conf: self.hora_conf, self.c = h, ajustes(); self.tope = self.total * self.c["tope_pruebas_pct"] // 100
 
     def vuelta(self):
-        self.ya = time.monotonic(); self.ps = w.procesos(); self.relee(); self.mira_maquina(); self.calcula_nivel(); self.busca(); self.mide(); self.techo(); self.actua(); self.reparte(); self.primera = False
+        self.ya = time.monotonic(); self.ps = w.procesos(); self.relee(); self.mira_maquina(); self.calcula_nivel(); self.despide(); self.busca(); self.mide(); self.techo(); self.actua(); self.reparte(); self.primera = False
         for t in self.v:
             if t.con and t.est == "cola" and self.ya - self.latido > 8: t._manda("ESPERA\n")
         if self.ya - self.latido > 8: self.latido = self.ya
