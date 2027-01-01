@@ -26,7 +26,7 @@ If it says that it can't find `blazt`, open a new terminal: it lives in `~/.loca
 
 `make install` puts everything in `~/.local`, starts the guardian as a service of your user and connects it to the agents you have: a variable in `~/.claude/settings.json`, another in `~/.codex/config.toml` and a plugin for OpenCode. It keeps a copy of each file it changes in `~/.local/state/blazt/copias`. `blazt uninstall` undoes it. What stays is your chat list, in `~/.local/state/blazt`, and your settings, in `~/.config/blazt`, with the key of your Telegram bot if you connected one.
 
-So far it has only been tested on Ubuntu 26.04, with tmux 3.6a and Python 3.14. On Windows it can only run inside WSL 2, which is untested, and it does not work on macOS. It reads files that Claude Code, Codex and OpenCode keep for themselves, so an update of theirs can break something here.
+So far it has only been tested on Ubuntu 26.04, with tmux 3.6a and Python 3.14. Windows 11 has its own edition, in the [`windows`](https://github.com/blaz3xl/blazt/tree/windows#install) branch. It does not work on macOS. It reads files that Claude Code, Codex and OpenCode keep for themselves, so an update of theirs can break something here.
 
 ## Everyday use
 
