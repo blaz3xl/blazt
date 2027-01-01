@@ -1,6 +1,8 @@
 # blazt en Windows
 
-Copia propia de [blazt](https://github.com/blaz3xl/blazt) adaptada a Windows 11. La licencia (CC BY-NC-ND 4.0) deja modificarla para uso propio, pero no repartir la versión modificada.
+La edición de [blazt](https://github.com/blaz3xl/blazt) para Windows 11. Vive en la rama `windows`; la de Linux sigue en `main`. Son dos ramas y no una porque el guardián, el instalador y las pruebas son distintos: **no hay que fusionar `windows` en `main`**, que dejaría de funcionar en Linux. Al revés sí: para traer aquí lo nuevo de Linux, `git merge main` dentro de `windows`.
+
+Cómo instalarlo desde cero está en el [README](README.es.md#instalar).
 
 ## Uso
 - Se abre con el acceso directo **blazt** del escritorio, o escribiendo `blazt` en cualquier terminal.
