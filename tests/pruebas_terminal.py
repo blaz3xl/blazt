@@ -1,24 +1,35 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Pruebas de la terminal con un «claude» de mentira y un tmux aparte: ni tus chats ni tu configuración intervienen."""
-import fcntl, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, threading, time, unittest
+import fcntl, json, os, pty, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, termios, threading, time, unittest
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-B = f"{RAIZ}/build/blazt"
-sys.path.insert(0, f"{RAIZ}/build")
+sys.path.insert(0, RAIZ)
+from blaztlib import windows as w
+T = w.posix(w.entorno()["LOCALAPPDATA"]) + "/blazt/pruebas"; os.makedirs(T, exist_ok=True)      # aparte de lo tuyo, y con un camino corto: ahí va un zócalo
+B = f"{RAIZ}/blazt"
+sys.path.insert(0, f"{RAIZ}")
 from blaztlib.base import tmux_base
-TMUX = tmux_base()[:-2]                               # el que va con blazt o, si no lo lleva, el del sistema
+TMUX = tmux_base()[:-2]
+def corren(texto):
+    """Los programas de MSYS2 en marcha que llevan eso en su orden."""
+    def de(n):
+        try: return open(f"/proc/{n}/cmdline", errors="replace").read().replace("\0", " ")
+        except OSError: return ""
+    return [n for n in os.listdir("/proc") if n.isdigit() and texto in de(n)]
 FALSO = '''#!/usr/bin/python3
 import json, os, signal, subprocess, sys, time
 CASA = os.environ["BLAZT_CASA"]; a = sys.argv[1:]
 i = next((a[n + 1] for n, x in enumerate(a[:-1]) if x in ("--resume", "--session-id")), "x")
-f = f"{CASA}/.claude/sessions/{os.getpid()}.json"
+sys.path.insert(0, "@RAIZ@")
+from blaztlib import windows as w
+pid = w.de_msys(os.getpid()); f = f"{CASA}/.claude/sessions/{pid}.json"
 def dice(**k):
     with open(f"{CASA}/.claude/projects/x/{i}.jsonl", "a") as t: t.write(json.dumps(dict(cwd=os.getcwd(), type="assistant", timestamp=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()), **k), separators=(",", ":")) + "\\n")
 def limite(t):                                    # la cuenta en uso se queda sin cuota hasta entonces
     open(CASA + "/gastada-" + json.load(open(CASA + "/.claude.json"))["oauthAccount"]["emailAddress"], "w").write(str(t)); dice(isApiErrorMessage=True, apiError="usage_limit_reached", quotaLimits=dict(resetsAt=t, rateLimitType="five_hour")); pon("idle")
-ini = open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19]
+ini = w.procesos()[pid][2]
 nom = a[a.index("--name") + 1] if "--name" in a else "Chat " + i[:4]
-def pon(s): open(f, "w").write(json.dumps(dict(pid=os.getpid(), sessionId=i, cwd=os.getcwd(), procStart=ini, kind="interactive", name=nom, status=s, statusUpdatedAt=time.time() * 1000)))
+def pon(s): open(f, "w").write(json.dumps(dict(pid=pid, sessionId=i, cwd=os.getcwd(), procStart=ini, kind="interactive", name=nom, status=s, statusUpdatedAt=time.time() * 1000)))
 def fin(*_): os.path.exists(f) and os.remove(f); sys.exit(0)
 signal.signal(signal.SIGTERM, fin); signal.signal(signal.SIGHUP, fin); n = [0]
 def gira(*_): n[0] += 1; print("tamaño cambiado", n[0], flush=True)
@@ -53,18 +64,18 @@ V1, V2 = "aaaa1111-0000-4000-8000-000000000001", "bbbb2222-0000-4000-8000-000000
 class Banco(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        d = cls.d = tempfile.mkdtemp(prefix="blazt-term-", dir=f"/run/user/{os.getuid()}"); cls.nombre = f"blazt-prueba-{os.getpid()}"
+        d = cls.d = tempfile.mkdtemp(prefix="blazt-term-", dir=T); cls.nombre = f"blazt-prueba-{os.getpid()}"
         for x in ("bin", "run", "estado", ".claude/sessions", "tienda", "juegos"): os.makedirs(f"{d}/{x}")
-        with open(f"{d}/bin/claude", "w") as f: f.write(FALSO)
+        with open(f"{d}/bin/claude", "w") as f: f.write(FALSO.replace("@RAIZ@", RAIZ))
         os.chmod(f"{d}/bin/claude", 0o755)
-        if TMUX == ["tmux"] and (t := shutil.which("tmux")): os.symlink(t, f"{d}/bin/tmux")      # esté donde esté
+        with open(f"{d}/energia", "w") as f: f.write("balanced")
         os.makedirs(f"{d}/.config/blazt"); shutil.copy(f"{RAIZ}/tests/telegram_falso.py", f"{d}/.config/blazt/telegram"); os.chmod(f"{d}/.config/blazt/telegram", 0o755)
         open(f"{d}/.claude/.credentials.json", "w").close()
         with open(f"{d}/.claude.json", "w") as f: json.dump(dict(oauthAccount=dict(emailAddress="uno@ejemplo.com"), knownAccounts=dict(u=dict(emailAddress="uno@ejemplo.com"), d=dict(emailAddress="dos@ejemplo.com"))), f)
         with open(f"{d}/estado/uso.json", "w") as f: json.dump({"uno@ejemplo.com": dict(a=time.time(), uso=dict(cinco=[42, int(time.time()) + 9000], semana=[16, int(time.time()) + 300000]))}, f)
         for x in (".bashrc",):
             with open(f"{d}/{x}", "w") as f: f.write("PS1='> '\n")
-        cls.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLAZT", "CLAUDE", "CODEX", "TMUX", "LC_"))}, "LANG": "es_ES.UTF-8", "BLAZT_CASA": d, "HOME": d, "BLAZT_RUN": f"{d}/run", "BLAZT_STATE": f"{d}/estado", "BLAZT_TMUX": cls.nombre, "BLAZT_PPD": f"{d}/nada", "BLAZT_DEPURA": "1", "DISPLAY": ":99",
+        cls.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLAZT", "CLAUDE", "CODEX", "TMUX", "LC_"))}, "LANG": "es_ES.UTF-8", "BLAZT_CASA": d, "HOME": d, "BLAZT_RUN": f"{d}/run", "BLAZT_STATE": f"{d}/estado", "BLAZT_TMUX": cls.nombre, "BLAZT_ENERGIA": f"{d}/energia", "BLAZT_PORTAPAPELES": f"{d}/portapapeles", "BLAZT_CARPETA": f"{d}/bin/carpeta", "BLAZT_SOLO": str(w.de_msys(os.getpid())), "BLAZT_DEPURA": "1",
                    "PATH": f"{d}/bin:/usr/bin:/bin", "TERM": "xterm-256color", "SHELL": "/bin/bash"}
         c = lambda k, i, n: dict(clave=k, cli="claude", id=i, cwd=f"{d}/{n}", titulo=f"Trabajo de {n}", perfil="", ops=["--model", "opus"], estado="abierto", arranque="otro-arranque", pid=1, visto=time.time(), desde=1)
         from hashlib import sha1
@@ -207,7 +218,7 @@ class Terminal(Banco):
         self.escribe("\x1b[24~") if self.t("display-message", "-p", "-t", "%0", "#{pane_active}").strip() != "1" else None; time.sleep(.3)
         self.escribe("q"); time.sleep(.6); self.assertEqual(os.waitpid(self.pid, os.WNOHANG)[0], self.pid, "q sale"); type(self).pid = 0
         abiertos = [json.load(open(f"{self.d}/.claude/sessions/{x}")) for x in self.sesiones()]
-        self.assertEqual([x["sessionId"] for x in abiertos if os.path.exists(f"/proc/{x['pid']}")], [id_], f"pero el chat sigue vivo, y solo ese: {abiertos}")
+        self.assertEqual([x["sessionId"] for x in abiertos if w.vive(x["pid"])], [id_], f"pero el chat sigue vivo, y solo ese: {abiertos}")
         self.conecta(150, 42); time.sleep(.8); e(lambda: "soy claude" in self.chat(), que="al volver está todo")
 
         self.t("kill-server"); time.sleep(.5); subprocess.run([B, "registrar"], env=self.env)
@@ -235,50 +246,28 @@ class Telegram(Banco):
         r = subprocess.run([B, "_dice", "ya está"], env={**self.env, "CLAUDE_CODE_SESSION_ID": V1}, capture_output=True, text=True); self.assertTrue(r.stdout.startswith("200\n"), r); self.assertEqual(pedido("sendMessage")[-1][1], dict(message_thread_id=str(hilos["tienda"]), text="ya está"))
         n = len(pedido("sendMessage")); manda(V1, "acaba"); manda(V2, "trabaja"); time.sleep(2.5); manda(V2, "acaba"); e(lambda: len(pedido("sendMessage")) > n, 40); time.sleep(3); x = pedido("sendMessage")[n:]; self.assertEqual([y[1]["message_thread_id"] for y in x], [str(hilos["juegos"])], "solo dice que ha acabado de quien no te ha escrito")
 
-        boton("Conversación entera", "No"); r = subprocess.run(["pgrep", "-f", f"{f}/telegram getUpdates"], capture_output=True, text=True).stdout; self.assertEqual(r, "", "apagado no escucha"); log = f"{self.d}/estado/panel.log"; self.assertFalse(os.path.exists(log) and open(log).read())
+        boton("Conversación entera", "No"); time.sleep(.5); self.assertEqual(corren(f"{f}/telegram getUpdates"), [], "apagado no escucha"); log = f"{self.d}/estado/panel.log"; self.assertFalse(os.path.exists(log) and open(log).read())
 
 
 class Energia(Banco):
-    @classmethod
-    def prepara(cls, d):
-        """Un ordenador de mentira con perfiles de energía, y un sistema que no deja cambiarlos hasta que se da permiso con sudo."""
-        p = f"{d}/sys/devices/system/cpu/cpufreq/policy0"; os.makedirs(p); cls.env = {**cls.env, "BLAZT_SYS": f"{d}/sys", "BLAZT_PPD": f"{d}/sys"}
-        for f, t in ((f"{p}/energy_performance_preference", "balance_performance\n"), (f"{d}/sin_permiso", ""), (f"{d}/bin/sudo", f'#!/bin/sh\nprintf "%s\\n" "$@" > {d}/sudo\nrm {d}/sin_permiso\n'),
-                     (f"{d}/bin/busctl", f"""#!/bin/sh
-echo "$*" >> {d}/busctl
-case "$*" in
-  *" Profiles") echo '{{"type":"aa{{sv}}","data":[{{"Profile":{{"type":"s","data":"power-saver"}}}},{{"Profile":{{"type":"s","data":"balanced"}}}},{{"Profile":{{"type":"s","data":"performance"}}}}]}}' ;;
-  *set-property*) [ -e {d}/sin_permiso ] && {{ echo "Failed to set property ActiveProfile: Access denied" >&2; exit 1; }}
-    case "$*" in *performance) v=performance ;; *power-saver) v=power ;; *) v=balance_performance ;; esac; echo $v > {p}/energy_performance_preference ;;
-esac
-""")):
-            with open(f, "w") as x: x.write(t)
-        for x in ("sudo", "busctl"): os.chmod(f"{d}/bin/{x}", 0o755)
-
     def test_el_boton(self):
-        e = self.espera; e(lambda: self.panel().count("dormido") == 2); self.pulsa("tienda"); e(lambda: V1 in self.chat().replace("\n", "")); h = self.hueco(); hay = lambda t: re.search(rf"(?m)^ +Energía +{t} *$", self.panel()); self.assertTrue(hay("equilibrado"), self.panel())
-        self.pulsa("Energía"); e(lambda: "Equilibrado (ahora)" in self.panel()); print("\n" + self.panel()); self.pulsa("Rendimiento"); e(lambda: "Falta un permiso" in self.panel(), que="el sistema no deja, y lo dice"); print("\n" + self.panel()); self.assertFalse(os.path.exists(f"{self.d}/sudo"), "nada de contraseñas sin pulsar")
-        self.pulsa("Darlo ahora"); e(lambda: "Permiso dado. Energía: rendimiento" in self.chat(), 20, que="se da y se cambia"); e(lambda: hay("rendimiento")); from pwd import getpwuid; yo = getpwuid(os.getuid()).pw_name; s = open(f"{self.d}/sudo").read(); self.assertIn("/etc/polkit-1/rules.d/50-blazt-energia.rules", s)
-        self.assertIn(f'if (action.id == "org.freedesktop.UPower.PowerProfiles.switch-profile" && subject.user == "{yo}") return polkit.Result.YES;', s, "solo para ese usuario y solo para eso"); self.assertEqual(s.count("return"), 1)
-        self.escribe("\r"); e(lambda: self.hueco() == h, que="al cerrarlo vuelve el chat que había"); os.remove(f"{self.d}/sudo"); self.pulsa("Energía"); e(lambda: "Rendimiento (ahora)" in self.panel()); self.pulsa("Ahorro"); e(lambda: hay("ahorro"), que="ya no pide nada"); self.assertFalse(os.path.exists(f"{self.d}/sudo"))
-        r = subprocess.run([B, "energia", "equilibrado"], env=self.env, capture_output=True, text=True); self.assertEqual(r.stdout, "Energía: equilibrado\n"); e(lambda: hay("equilibrado"), que="si se cambia fuera, también se ve"); log = f"{self.d}/estado/panel.log"; self.assertFalse(os.path.exists(log) and open(log).read())
+        """El modo de energía es de mentira («BLAZT_ENERGIA»): probarlo no cambia el del ordenador."""
+        e = self.espera; e(lambda: self.panel().count("dormido") == 2); hay = lambda t: re.search(rf"(?m)^ +Energía +{t} *$", self.panel()); self.assertTrue(hay("equilibrado"), self.panel()); que = lambda: open(f"{self.d}/energia").read()
+        self.pulsa("Energía"); e(lambda: "Equilibrado (ahora)" in self.panel()); print("\n" + self.panel()); self.pulsa("Rendimiento"); e(lambda: hay("rendimiento"), que="se cambia"); self.assertEqual(que(), "performance")
+        r = subprocess.run([B, "energia", "ahorro"], env=self.env, capture_output=True, text=True); self.assertEqual(r.stdout, "Energía: ahorro\n"); e(lambda: hay("ahorro"), que="si se cambia fuera, también se ve"); log = f"{self.d}/estado/panel.log"; self.assertFalse(os.path.exists(log) and open(log).read())
 
 
 class Relevo(Banco):
     @classmethod
-    def prepara(cls, d):
-        with open(f"{d}/bin/systemctl", "w") as f: f.write(f'#!/bin/sh\necho "$*" >> {d}/systemctl\n')
-        os.chmod(f"{d}/bin/systemctl", 0o755); open(f"{d}/estado/relevo", "w").close()
+    def prepara(cls, d): open(f"{d}/estado/relevo", "w").close(); os.makedirs(f"{d}/proc"); cls.env["BLAZT_PROC"] = f"{d}/proc"
 
     def test_espera_a_que_no_haya_cola(self):
         """Un guardián nuevo no entra mientras haya algo esperando: al reiniciarse lo soltaría todo de golpe."""
-        e = self.espera; e(lambda: "en cola" in self.panel()); time.sleep(3); f = f"{self.d}/systemctl"; self.assertFalse(os.path.exists(f)); type(self).cola = False
-        e(lambda: os.path.exists(f), que="entra en cuanto no espera nadie"); time.sleep(2.5); self.assertEqual(open(f).read(), "--user restart blaztd.service\n", "y una sola vez"); self.assertFalse(os.path.exists(f"{self.d}/estado/relevo"))
+        e = self.espera; f = f"{self.d}/run/sock"; e(lambda: "en cola" in self.panel()); time.sleep(3); self.assertFalse(os.path.exists(f)); type(self).cola = False
+        e(lambda: os.path.exists(f) and os.path.exists(f"{self.d}/run/eventos"), que="entra en cuanto no espera nadie"); self.assertFalse(os.path.exists(f"{self.d}/estado/relevo")); self.assertEqual(open(f"{self.d}/run/eventos").read().count("\tinicio\t"), 1); s = socket.socket(socket.AF_UNIX); s.connect(f); s.sendall(b"SAL\n"); self.assertEqual(s.recv(9), b"OK\n"); s.close(); e(lambda: not os.path.exists(f), que="y se va cuando se le dice")
 
 
 class Idioma(Banco):
-    prepara = classmethod(Energia.prepara.__func__)
-
     def test_de_uno_a_otro(self):
         e = self.espera; e(lambda: self.panel().count("dormido") == 2); self.pulsa("tienda"); e(lambda: V1 in self.chat().replace("\n", "")); e(lambda: "en espera" in self.panel()); h = self.hueco(); pid = lambda: self.t("display-message", "-p", "-t", h, "#{pane_pid}"); antes = pid()
         ES = re.compile(r"[áéíóúñ¿¡«»]|\b(de|en|el|la|que|libres|semana|cola|pausa|nuevo|anteriores|ayuda|pruebas?|dormido|espera|trabajando|ahora|volver|elige)\b", re.I)
@@ -324,13 +313,13 @@ class Botones(Banco):
         self.assertEqual(len(set(abajo)), 2, "los botones de abajo tienen su propio fondo"); print("\n" + self.panel())
 
     def test_y_elegir_carpeta(self):
-        """La ventana del escritorio la hace aquí un «zenity» de mentira, que contesta lo que haya en «elige»."""
-        with open(f"{self.d}/bin/zenity", "w") as f: f.write(f'#!/bin/sh\necho "$DISPLAY $*" >> {self.d}/ventana\nwhile [ ! -e {self.d}/elige ]; do sleep .1; done\ncat {self.d}/elige; rm {self.d}/elige\n')
-        os.chmod(f"{self.d}/bin/zenity", 0o755); e = self.espera; e(self.en_lista); self.pulsa("Nuevo"); e(lambda: "¿En qué carpeta?" in self.panel()); print("\n" + self.panel()); self.pulsa("xaminar…"); e(lambda: "Elige la carpeta" in self.panel())
-        e(lambda: os.path.exists(f"{self.d}/ventana")); self.assertRegex(open(f"{self.d}/ventana").read(), r"^:99 --file-selection --directory --title ¿En qué carpeta\? ")
+        """La ventana del escritorio la hace aquí un guion de mentira, que contesta lo que haya en «elige»."""
+        with open(f"{self.d}/bin/carpeta", "w") as f: f.write(f'#!/bin/sh\ntouch {self.d}/ventana\nwhile [ ! -e {self.d}/elige ]; do sleep .1; done\ncat {self.d}/elige; rm {self.d}/elige\n')
+        os.chmod(f"{self.d}/bin/carpeta", 0o755); e = self.espera; e(self.en_lista); self.pulsa("Nuevo"); e(lambda: "¿En qué carpeta?" in self.panel()); print("\n" + self.panel()); self.pulsa("xaminar…"); e(lambda: "Elige la carpeta" in self.panel())
+        e(lambda: os.path.exists(f"{self.d}/ventana"))
         open(f"{self.d}/e", "w").write(f"{self.d}/tienda\n"); os.rename(f"{self.d}/e", f"{self.d}/elige"); e(lambda: "Abrir en tienda" in self.panel(), que="abre en la elegida"); self.pulsa("Volver"); e(self.en_lista)
         self.pulsa("Nuevo"); e(lambda: "¿En qué carpeta?" in self.panel()); self.pulsa("xaminar…"); e(lambda: "Elige la carpeta" in self.panel()); self.pulsa("Cancelar"); e(lambda: "¿En qué carpeta?" in self.panel(), que="cancelar vuelve a la lista de carpetas")
-        self.assertEqual(subprocess.run(["pgrep", "-f", f"{self.d}/bin/zenity"], capture_output=True, text=True).stdout, ""); self.escribe("\x1b"); e(self.en_lista)
+        self.assertEqual(corren(f"{self.d}/bin/carpeta"), []); self.escribe("\x1b"); e(self.en_lista)
 
 
 CURL = '''#!/usr/bin/python3
@@ -366,7 +355,7 @@ class SinTelegram(Banco):
         u = lambda i, t, quien, tipo="private": dict(update_id=i, message=dict(message_id=i, date=int(time.time()), text=t, chat=dict(id=quien, type=tipo)))
         with open(f"{self.d}/e.json", "w") as x: json.dump([u(1, n, 666, "group"), u(2, "hola", 777), u(3, n, 4242)], x)
         os.rename(f"{self.d}/e.json", f"{self.d}/entra.json"); e(lambda: self.menu("3. Conectado"), que="solo vale quien le envía ese número"); self.escribe("\r"); e(lambda: re.search(r"Telegram +no\b", self.panel()), que="y el botón aparece en el panel"); print("\n" + self.panel())
-        self.assertEqual((open(f + ".clave").read(), os.stat(f + ".clave").st_mode & 0o777, os.path.exists(f + ".clave.nueva")), (f"{clave}\n4242\n", 0o600, False)); ps = [json.loads(l) for l in open(f"{self.d}/pedido")]
+        self.assertEqual((open(f + ".clave").read(), os.path.exists(f + ".clave.nueva")), (f"{clave}\n4242\n", False)); ps = [json.loads(l) for l in open(f"{self.d}/pedido")]
         self.assertEqual({tuple(x[2]) for x in ps}, {("-s", "-m", "65", "-K", "-")}, "ni la clave ni lo que se dice salen en la lista de procesos"); self.assertEqual((ps[-1][0], ps[-1][1]["chat_id"]), ("sendMessage", "4242"))
 
         with open(f, "w") as x: x.write("#!/bin/sh\n")

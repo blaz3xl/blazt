@@ -4,7 +4,7 @@ blazt no lee credenciales ni le pregunta nada a Anthropic: usa lo que enseña la
 lo corta el límite."""
 import datetime, json, os, re, shlex, time
 from . import chats as ch
-from .base import CASA, EN, ESTADO, L, escribe, lee_json
+from .base import BLAZT, CASA, EN, ESTADO, L, escribe, lee_json
 from .terminal import escrito, tmux
 
 SESION, AJUSTES = f"{CASA}/.claude/.credentials.json", f"{CASA}/.claude.json"       # de la primera solo se mira la fecha
@@ -125,7 +125,7 @@ def pantalla_de_uso(basta=bool):
     """(correo, datos) de la pantalla «/usage» de Claude Code: la abre donde no se ve, espera la respuesta y la cierra. No gasta cuota. Los
     datos pueden llegar en dos veces: «basta» dice si ya está lo que se busca y, si no, se le dan 8 segundos."""
     t0, pulsado, z = time.time(), 0, f"={ch.USO}:"; cwd = next((v["cwd"] for v in ch.vivos() if v["cli"] == "claude" and os.path.isdir(v["cwd"])), CASA)
-    tmux("new-session", "-d", "-s", ch.USO, "-x", 110, "-y", 50, "-c", cwd, "exec " + shlex.join(["env", "-u", "CLAUDECODE", "BLAZT_OFF=1", "nice", ch.programa("claude") or "claude", "--name", ch.USO, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']))
+    tmux("new-session", "-d", "-s", ch.USO, "-x", 110, "-y", 50, "-c", cwd, "exec " + shlex.join([BLAZT, "_chat", "-", ch.programa("claude") or "claude", "--name", ch.USO, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']))
     try:
         while time.time() < (pulsado + 15 if pulsado else t0 + 45):
             time.sleep(.5)
@@ -136,7 +136,12 @@ def pantalla_de_uso(basta=bool):
             if u.get("fetchedAtMs", 0) / 1000 < pulsado or not basta(v) and time.time() < pulsado + 8: continue
             return ((d.get("knownAccounts") or {}).get(u.get("accountUuid")) or {}).get("emailAddress") or actual(), v
         return None
-    finally: tmux("kill-session", "-t", f"={ch.USO}", ok=False)
+    finally:                                                                      # que se despida: si se la corta, Claude Code cree que se ha roto y la próxima vez arranca con la pantalla antigua
+        tmux("send-keys", "-t", z, "Escape", ok=False); time.sleep(.4); tmux("send-keys", "-t", z, "-l", "/exit", ok=False); time.sleep(.4); tmux("send-keys", "-t", z, "Enter", ok=False)
+        for _ in range(12):
+            time.sleep(.5)
+            if tmux("list-panes", "-t", z, "-F", "#{pane_dead}", ok=False).strip() != "0": break
+        tmux("kill-session", "-t", f"={ch.USO}", ok=False)
 
 
 def apunta_uso(c, v): escribe(MEDIDA, json.dumps({**(lee_json(MEDIDA) or {}), c: dict(a=time.time(), uso=ventanas(v))}))

@@ -21,7 +21,7 @@ def en_marcha():
     """Lo que hay a medias o acaba de terminar; None si no hay nada."""
     d = lee_json(PASO)
     if not d or time.time() - d["hora"] > (25 if d["fin"] else 1000): return None
-    return d if d["fin"] or d.get("tecla") or os.path.exists(f"/proc/{d['pid']}") else None
+    return d if d["fin"] or d.get("tecla") or os.path.exists(f"/proc/{d['pid']}/winpid") else None
 
 
 def cancela():

@@ -1,13 +1,17 @@
 """Rutas y utilidades comunes. Todo se puede redirigir por entorno para probarlo aparte."""
 import json, os, re, socket, subprocess, sys, time, traceback
+from . import windows as w
 
-CASA = os.environ.get("BLAZT_CASA") or os.path.expanduser("~")
-RUN = os.environ.get("BLAZT_RUN") or f"/run/user/{os.getuid()}/blazt"
-ESTADO = os.environ.get("BLAZT_STATE") or f"{CASA}/.local/state/blazt"
+_ent = w.entorno()                                                      # de Windows mismo: MSYS2 no siempre pasa estas variables
+CASA = os.environ.get("BLAZT_CASA") or w.posix(_ent.get("USERPROFILE") or os.path.expanduser("~"))
+SITIO = os.environ.get("BLAZT_SITIO") or f"{w.posix(_ent.get('LOCALAPPDATA') or CASA + '/AppData/Local')}/blazt"          # aquí vive todo lo de blazt: MSYS2, los programas y lo que apunta
+RUN = os.environ.get("BLAZT_RUN") or f"{SITIO}/run"
+ESTADO = os.environ.get("BLAZT_STATE") or f"{SITIO}/estado"
 LIB = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))      # carpeta con los programas
-SH, BLAZT = f"{LIB}/blazt-sh", f"{LIB}/blazt"
+BLAZT = f"{LIB}/blazt"
 TMUX = os.environ.get("BLAZT_TMUX") or "blazt"                          # nombre del servidor de tmux
-RESCATE = os.environ.get("BLAZT_RESCATE") or "/var/lib/blazt/rescate.log"   # lo escribe el vigilante del sistema, si está instalado
+os.environ.update(HOME=os.environ.get("BLAZT_CASA") or CASA, SHELL="/usr/bin/bash", MSYS2_ARG_CONV_EXCL="*")                          # a los programas de Windows, los argumentos tal cual
+if "/usr/bin" not in os.environ.get("PATH", "").split(":")[:3]: os.environ["PATH"] = "/usr/bin:" + os.environ.get("PATH", "")
 
 
 def lee(ruta, defecto="", n=-1):
@@ -34,7 +38,12 @@ def escribe(ruta, texto, modo=0o600):
 # ---------- idioma ----------
 RELEVO = f"{ESTADO}/relevo"                                              # hay un guardián nuevo esperando a que no quede nada en cola
 IDIOMA = f"{ESTADO}/idioma"                                              # «es» o «en»; lo cambia «blazt idioma» y lo lee también el guardián
-EN = not (lee(IDIOMA) or next((v for v in map(os.environ.get, ("LC_ALL", "LC_MESSAGES", "LANG")) if v), "es")).startswith("es")
+EN = not (lee(IDIOMA) or w.idioma()).startswith("es")
+
+
+def relee_idioma():
+    global EN
+    EN = not (lee(IDIOMA) or w.idioma()).startswith("es")
 
 
 def L(es, en):
@@ -72,10 +81,18 @@ def pide(txt):
     except OSError: return L("el guardián no contesta", "the guardian does not answer")
 
 
-def tmux_base():
-    propio = f"{LIB}/tmux/usr/bin/tmux"
-    if not os.path.exists(propio): return ["tmux", "-L", TMUX]
-    return ["/lib64/ld-linux-x86-64.so.2", "--library-path", f"{LIB}/tmux/usr/lib/x86_64-linux-gnu", "--argv0", "tmux", propio, "-L", TMUX]
+def arranca_guardian(*a, prog=BLAZT):
+    """Lo deja en marcha aparte. Si ya hay uno, el nuevo se da cuenta y se va."""
+    w.aparte([prog, "_guardian", *a])
+
+
+def releva_guardian(prog=BLAZT):
+    """Cambia el guardián por el recién instalado: el de antes suelta lo que tenga y se va."""
+    if os.path.exists(RELEVO): os.remove(RELEVO)
+    pide("SAL"); arranca_guardian("espera", prog=prog)
+
+
+def tmux_base(): return ["tmux", "-u", "-L", TMUX]
 
 
 

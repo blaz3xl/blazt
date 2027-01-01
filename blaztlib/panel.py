@@ -1,7 +1,8 @@
 """Panel lateral: la máquina, la cuenta, los chats y las pruebas. Solo se vuelven a escribir las líneas que cambian."""
 import glob, json, os, re, select, shlex, signal, subprocess, sys, termios, time, traceback, tty, unicodedata
 from . import chats as ch, continua as co, cuota as cu, energia as en, telegram as tg
-from .base import BLAZT, CASA, ESTADO, L, RELEVO, RUN, SH, dura, escribe, guardian, lee, pal, pide, tam, tmux_base
+from . import windows as w
+from .base import BLAZT, CASA, ESTADO, L, RELEVO, RUN, arranca_guardian, dura, escribe, guardian, lee, pal, pide, releva_guardian, tam, tmux_base
 from .maquina import Chip
 from . import terminal as tm
 from .terminal import ANCHO, ESTRECHO, tmux
@@ -101,7 +102,7 @@ class Panel:
         self.g, self.vivos, self.lista, self.panes, self.ents, self.terms, self.ps = None, [], [], [], [], [], {}
         self.sel = self.menu = self.paso = self.boton = self.busca = None; self.foco = self.presta = False; self.msg, self.msg_fin, self.hueco = "", 0, ""
         self.visto, self.en_pane, self.mem, self.marcas, self.zonas, self.antes, self.hijos = {}, {}, {}, {}, {}, [], []
-        self.t_v = self.t_p = self.t_m = self.t_clic = 0; self.pos = 0; self.w, self.h = ANCHO, 30; self.buf = b""
+        self.t_v = self.t_p = self.t_m = self.t_clic = 0; self.t_g = time.time(); self.pos = 0; self.w, self.h = ANCHO, 30; self.buf = b""
         self.chip = Chip(); self.chip.mide(); self.cta = cu.mira(); self.miran = True; self.color = None; self.mirado = {}; self.tg = tg.Cartero(); self.perfil, self.vuelta, self.plan = en.actual(), "", co.plan()
 
     def viste(self, r):
@@ -118,11 +119,11 @@ class Panel:
     # ---------- datos ----------
     def lee_panes(self):
         F = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_current_path}\t#{@clave}\t#{@inicio}\t#{pane_current_command}"
-        r, self.miran = [], False
+        r, self.miran, ps = [], False, w.procesos()
         for l in tmux("list-panes", "-s", "-t", "=blazt", "-F", F, ";", "list-clients", "-t", "=blazt", "-F", "cliente").splitlines():
             f = l.split("\t")
             if f[0] == "cliente": self.miran = True
-            elif len(f) == 9: r.append(dict(id=f[0], vent=f[1], pid=int(f[2] or 0), muerto=f[3] == "1", cod=f[4], cwd=f[5], clave=f[6], inicio=f[7] == "1", com=f[8]))
+            elif len(f) == 9: pid = w.de_msys(f[2]); r.append(dict(id=f[0], vent=f[1], msys=f[2], pid=pid, muerto=f[3] == "1", cod=f[4], cwd=f[5], clave=f[6], inicio=f[7] == "1", com=self.que_corre(pid, ps)))
         self.panes = [p for p in r if p["id"] != "%0"]
         v0 = next((p["vent"] for p in r if p["id"] == "%0"), "")
         self.hueco = next((p["id"] for p in self.panes if p["vent"] == v0), "")
@@ -132,10 +133,15 @@ class Panel:
             self.hueco = tmux("split-window", "-h", "-d", "-t", "%0", "-l", max(20, vw - ANCHO - 1), "-c", CASA, "-P", "-F", "#{pane_id}", shlex.join([BLAZT, "_inicio"])).strip()
             tmux("set-option", "-p", "-t", self.hueco, "@inicio", "1"); return self.lee_panes()
 
+    def que_corre(self, pid, ps):
+        """El programa que hay al final de ese hueco: tmux solo ve el primero, y aquí debajo puede haber más."""
+        h = [p for p, x in ps.items() if x[0] == pid and x[1].lower() not in ("conhost", "openconsole")]; return self.que_corre(max(h), ps) if h else ps.get(pid, (0, ""))[1].lower()
+
     def refresca(self, fuerza=False):
         """Con la ventana cerrada no hay nadie a quien enseñárselo: basta con llevar la lista al día de tarde en tarde."""
         ya = time.time(); self.g = guardian(); self.hijos = [p for p in self.hijos if p.poll() is None]
-        if os.path.exists(RELEVO) and not any(t["est"] in ("cola", "pausa") for t in (self.g or {}).get("trabajos", [])): os.remove(RELEVO); self.hijos.append(subprocess.Popen(["systemctl", "--user", "restart", "blaztd.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        if os.path.exists(RELEVO) and not any(t["est"] in ("cola", "pausa") for t in (self.g or {}).get("trabajos", [])): releva_guardian(); self.t_g = ya
+        if not self.g and ya - self.t_g > 10 and not os.environ.get("BLAZT_CASA"): self.t_g = ya; arranca_guardian()      # nadie más lo levanta si se cae
         if fuerza or ya - self.t_p > (10 if self.miran else 120): self.lee_panes(); self.entierra()
         if fuerza or ya - self.t_v > (1.8 if self.miran else 29):
             self.t_v = ya; self.lee_chats(ya); self.chip.mide(); self.perfil = en.actual(); self.paso = co.en_marcha()
@@ -150,7 +156,9 @@ class Panel:
         self.tg.escucha(ya)
 
     def lee_chats(self, ya):
-        self.ps = ch.procesos([p["pid"] for p in self.panes if not p["muerto"]]); self.vivos = ch.vivos(self.ps); pp = {p["pid"]: p["id"] for p in self.panes}
+        self.ps = ch.procesos(); self.vivos = ch.vivos(self.ps)
+        for p in self.panes: p["pid"] = w.de_msys(p["msys"]); p["com"] = self.que_corre(p["pid"], self.ps)       # al convertirse en otro programa, en Windows cambia de número
+        pp = {p["pid"]: p["id"] for p in self.panes}
         for v in self.vivos:
             v["pane"] = next((pp[a] for a in ch.ascendientes(v["pid"], self.ps) if a in pp), None)
             if v["pane"]: self.en_pane[v["pane"]] = v["clave"]
@@ -170,17 +178,14 @@ class Panel:
             if e["clave"] not in hay and e["clave"] in por: e.update(pane=por[e["clave"]], est="abre")
             if e.get("est") == "trabaja" and e.get("fondo") and (v := [t for t in (self.g or {}).get("trabajos", []) if t["ses"] == e["id"] and t["est"] != "resto"]) and all(t["tipo"] == 1 for t in v): e["est"] = "libre"     # solo ha dejado servidores en marcha: no espera a nada
         con = {e.get("pane") for e in self.ents}
-        self.terms = [p for p in self.panes if p["id"] not in con and not p["muerto"] and not (p["inicio"] and p["com"] in ("bash", "blazt", "python3", "zsh", "fish"))]
+        self.terms = [p for p in self.panes if p["id"] not in con and not p["muerto"] and not (p["inicio"] and re.match("(bash|sh|env|python.*|powershell|pwsh|)$", p["com"]))]
         de = {e["pane"]: "cortado" if e.get("est") == "cuota" else "chat" for e in self.ents if e.get("pane")}; m = {p["id"]: de.get(p["id"], "") for p in self.panes}     # lo mira el menú del ratón
         if n := [x for p, v in m.items() if self.marcas.get(p) != v for x in (";", "set-option", "-p", "-t", p, "@chat", v)]: tmux(*n[1:], ok=False)
         self.marcas = m
 
     def memoria(self, pid):
-        cg = lee(f"/proc/{pid}/cgroup").strip().partition("0::")[2]; m = 0
-        if "/chats/" not in cg: return self.ps[pid][3]
-        for d in {f"/sys/fs/cgroup{cg}", f"/sys/fs/cgroup{os.path.dirname(cg)}/aux-{pid}"}:
-            s = dict(l.split() for l in lee(f"{d}/memory.stat").splitlines()); m += int(s.get("anon", 0)) + int(s.get("shmem", 0)) + int(lee(f"{d}/memory.swap.current") or 0)
-        return m >> 20
+        """Lo que ocupa el chat con lo que tenga abierto, sin contar sus órdenes: esas salen aparte, en las pruebas."""
+        return sum(self.ps[p][3] for p in w.arbol([pid], self.ps, {t.get("raiz") for t in (self.g or {}).get("trabajos", [])}))
 
     def entierra(self):
         """Recoge los chats que han terminado y pone otra cosa en su hueco."""
@@ -190,7 +195,7 @@ class Panel:
             if k:
                 with ch.Lista() as l:
                     c = l.de(k)
-                    if c and c["estado"] == "abierto":
+                    if c and (c["estado"] == "abierto" or c["estado"] == "dormido" and not c.get("nota") and not c.get("cerrando")):      # el hueco tarda algo más en irse que el programa: puede que ya se haya apuntado como dormido
                         c.pop("lanzado", None)
                         if mal: c.update(estado="dormido", nota=L("se cerró solo", "it closed by itself")); self.di(limpia(" ".join(fin)) or L("El chat se cerró solo.", "The chat closed by itself."), 25)
                         else: c.update(estado="cerrado", visto=time.time())
@@ -219,7 +224,7 @@ class Panel:
         ya = time.time()
         if datos.get("id"):
             with ch.Lista() as l: l.pon(k, estado="abierto", arranque=ch.arranque(), en_blazt=True, lanzado=ya, visto=ya, cwd=cwd, **datos).pop("nota", None)
-        pane = self.crea(cwd, "exec " + shlex.join([SH, "--chat", k, "--", *orden])); tmux("set-option", "-p", "-t", pane, "@clave", k)
+        pane = self.crea(cwd, "exec " + shlex.join([BLAZT, "_chat", k, *orden])); tmux("set-option", "-p", "-t", pane, "@clave", k)
         self.muestra(pane); self.t_v = 0
 
     # ---------- acciones ----------
@@ -306,10 +311,7 @@ class Panel:
         v = en.hay()
         def pon(p):
             mal = en.pon(p); self.perfil = en.actual()
-            if mal != "permiso": return self.di(L(f"No ha funcionado: {mal}", f"It did not work: {mal}") if mal else L("Energía: ", "Power: ") + en.PERFILES[p][0].lower())
-            self.pregunta(L("Falta un permiso", "A permission is missing"), (L("Darlo ahora", "Give it now"), L("Por el escritorio remoto, el\nsistema no deja cambiarlo.\nPide tu contraseña, una vez.", "Over the remote desktop, the\nsystem won't let you change it.\nIt asks your password, once."), lambda: permiso(p)))
-        def permiso(p):
-            h = self.hueco; self.muestra(self.crea(CASA, shlex.join(["sh", "-c", '"$0" energia permiso "$1"; printf "\n%s" "$2"; read -r _', BLAZT, p, L("Pulsa Intro para cerrar esto.", "Press Enter to close this.")]))); self.vuelta = h
+            self.di(L(f"No ha funcionado: {mal}", f"It did not work: {mal}") if mal else L("Energía: ", "Power: ") + en.PERFILES[p][0].lower())
         self.pregunta(L("Energía", "Power"), *[(en.PERFILES[p][0] + L(" (ahora)", " (now)") * (p == self.perfil), en.PERFILES[p][1], lambda p=p: pon(p)) for p in v], sel=v.index(self.perfil) if self.perfil in v else 0)
 
     def cancela(self):
@@ -345,15 +347,14 @@ class Panel:
     def trae(self, e):
         self.cierra_proc(e)
         for _ in range(50):
-            if not os.path.exists(f"/proc/{e['pid']}"): e.pop("est"); return self.abre(e, ya=True)
+            if not w.vive(e["pid"]): e.pop("est"); return self.abre(e, ya=True)
             time.sleep(.1)
         self.di(L("El otro chat no se cierra. Ciérralo tú y vuelve a intentarlo.", "The other chat won't close. Close it yourself and try again."))
 
     def cierra_proc(self, e):
-        if e.get("est") and e.get("pid"):
-            try: os.kill(e["pid"], signal.SIGTERM)
-            except ProcessLookupError: pass
-        elif e.get("pane"): self.quita_pane(e["pane"])
+        """Al quitarle la terminal, el agente se despide solo. Uno que está en otra ventana solo se puede cortar."""
+        if e.get("pane"): self.quita_pane(e["pane"])
+        elif e.get("est") and e.get("pid"): w.mata(e["pid"])
 
     def quita_pane(self, pane):
         """Nunca se cierra lo que está a la vista sin poner antes otra cosa: tmux desharía el reparto."""
@@ -370,7 +371,7 @@ class Panel:
 
     def cierra_term(self, pane):
         com = next((p["com"] for p in self.panes if p["id"] == pane), "")
-        if com in ("", "bash", "zsh", "fish", "sh"): return self.quita_pane(pane)
+        if com in ("", "bash", "sh", "powershell", "pwsh", "cmd"): return self.quita_pane(pane)
         self.pregunta(L(f"Ahí está en marcha {com}", f"{com} is running there"), (L("Cerrarla igualmente", "Close it anyway"), "", lambda: self.quita_pane(pane)))
 
     def nuevo(self):
@@ -386,11 +387,11 @@ class Panel:
 
     def elegida(self):
         d = self.busca.stdout.read().decode(errors="replace").strip(); self.busca.stdout.close(); self.busca.wait(); self.busca = self.menu = None
-        if d: self.elige_cli(d)
+        if d: self.elige_cli(w.posix(d))
         else: self.nuevo()
 
     def escribe_carpeta(self):
-        self.menu = dict(tit=L("Escribe la carpeta", "Type the folder"), texto=CASA + "/", filas=[], sel=0, completa=True, hace=lambda t: self.elige_cli(os.path.expanduser(t.rstrip("/") or "/")), pie=L("Tab completa, Intro abre, Esc sale", "Tab fills, Enter opens, Esc quits"))
+        self.menu = dict(tit=L("Escribe la carpeta", "Type the folder"), texto=w.nativa(CASA).replace("\\", "/") + "/", filas=[], sel=0, completa=True, hace=lambda t: self.elige_cli(w.posix(os.path.expanduser(t.strip().strip('"')))), pie=L("Tab completa, Intro abre, Esc sale", "Tab fills, Enter opens, Esc quits"))
 
     def elige_cli(self, d):
         if not os.path.isdir(d): return self.di(L(f"No existe {d}", f"{d} does not exist"))
@@ -400,7 +401,7 @@ class Panel:
         f = [("Claude", "", lambda: va("claude"))]
         f += [(L(f"Claude con {p}", f"Claude with {p}"), "", lambda p=p: va("claude", p)) for p in dict.fromkeys(n for n, _ in ch.PERFILES)]
         f += [(ch.NOMBRE[x], "", lambda x=x: va(x)) for x in ("codex", "opencode") if ch.programa(x)]
-        f += [("Terminal", L("sin agente", "no agent"), lambda: self.muestra(self.crea(d, os.environ.get("SHELL") or "/bin/bash"))), (L("Volver", "Back"), "", None)]
+        f += [("Terminal", L("sin agente", "no agent"), lambda: self.muestra(self.crea(d, "bash" if os.environ.get("BLAZT_CASA") else "exec " + shlex.join([BLAZT, "_chat", "-", w.powershell(), "-NoLogo"])))), (L("Volver", "Back"), "", None)]
         self.menu = dict(tit=L(f"Abrir en {os.path.basename(d) or d}", f"Open in {os.path.basename(d) or d}"), filas=f, sel=0)
 
     def anteriores(self):
@@ -439,7 +440,7 @@ class Panel:
         elif k == "intro": self.menu = None; m["hace"](m["texto"])
         elif k == "borra": m["texto"] = m["texto"][:-1]
         elif k == "tab" and m.get("completa"):
-            v = [d for d in sorted(glob.glob(glob.escape(os.path.expanduser(m["texto"])) + "*")) if os.path.isdir(d)]
+            v = [d for d in sorted(glob.glob(glob.escape(os.path.expanduser(m["texto"].replace("\\", "/"))) + "*")) if os.path.isdir(d)]
             if v: c = os.path.commonprefix(v); m["texto"] = c + "/" if len(v) == 1 else c
         elif len(k) == 1: m["texto"] += k
 

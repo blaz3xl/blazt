@@ -1,6 +1,7 @@
 """Órdenes de blazt."""
 import os, re, subprocess, sys, time
-from .base import BLAZT, CASA, ESTADO, IDIOMA, L, RESCATE, RUN, SH, dura, escribe, extra, guardian, lee, pal, pide, tam
+from . import windows as w
+from .base import BLAZT, ESTADO, IDIOMA, L, RUN, dura, escribe, extra, guardian, lee, pal, pide, tam
 
 USO = L("""blazt                            abre la terminal con todos los chats
 blazt estado                     procesador, memoria, cuota y pruebas en marcha
@@ -31,7 +32,7 @@ blazt install | uninstall | check""")
 INGLES = {"continue": "continua", "open": "abrir", "history": "historial", "pause": "pausa", "resume": "sigue", "stop": "para", "events": "eventos",
           "power": "energia", "language": "idioma", "install": "instalar", "uninstall": "desinstalar", "check": "comprobar"}
 ORDENES = {}                                                                         # las que añada tu extra.py: {nombre: función que recibe el resto}
-SOLAS = ("registrar", "run", "_inicio", "_copia", "_pega", "_enlace", "_examina")     # estas no lo necesitan, y tienen que ir rápido
+SOLAS = ("registrar", "run", "_chat", "_guardian", "_inicio", "_copia", "_pega", "_enlace", "_examina")     # estas no lo necesitan, y tienen que ir rápido
 
 
 def estado():
@@ -41,7 +42,7 @@ def estado():
     h = mq.Chip(); h.mide(); time.sleep(.5); h.mide(); m = cu.mira()
     if h.hilos: print(L(f"Procesador: {sum(h.hilos) // len(h.hilos)} % ({len(set(h.nucleo))} núcleos, {len(h.hilos)} hilos: {' '.join(map(str, h.hilos))})", f"Processor: {sum(h.hilos) // len(h.hilos)}% ({len(set(h.nucleo))} cores, {len(h.hilos)} threads: {' '.join(map(str, h.hilos))})") + (L(f", gráfica {h.gpu} %", f", graphics {h.gpu}%") if h.gpu is not None else "") + (f", {h.grados} °C" if h.grados else "") + (L(f", perfil {en.PERFILES[p][0].lower()}", f", {en.PERFILES[p][0].lower()} profile") if (p := en.actual()) else "") + ".")
     if m["actual"]: print(L(f"Cuenta: {cu.dice(m, m['actual'])}.", f"Account: {cu.dice(m, m['actual'])}."))
-    print(L(f"Memoria: {tam(g['disp'])} libres de {tam(g['total'])}, {g['nivel_txt']}. Intercambio usado: {tam(g['swap_t'] - g['swap_l'])} de {tam(g['swap_t'])}.", f"Memory: {tam(g['disp'])} free of {tam(g['total'])}, {g['nivel_txt']}. Swap used: {tam(g['swap_t'] - g['swap_l'])} of {tam(g['swap_t'])}.") + (L(f" /tmp ocupa {tam(g['tmp'])} de memoria.", f" /tmp is using {tam(g['tmp'])} of memory.") if g["tmp"] >= 500 else ""))
+    print(L(f"Memoria: {tam(g['disp'])} libres de {tam(g['total'])}, {g['nivel_txt']}. Archivo de paginación usado: {tam(g['swap_t'] - g['swap_l'])} de {tam(g['swap_t'])}.", f"Memory: {tam(g['disp'])} free of {tam(g['total'])}, {g['nivel_txt']}. Page file used: {tam(g['swap_t'] - g['swap_l'])} of {tam(g['swap_t'])}.") + (L(f" /tmp ocupa {tam(g['tmp'])} de memoria.", f" /tmp is using {tam(g['tmp'])} of memory.") if g["tmp"] >= 500 else ""))
     v = [t for t in g["trabajos"] if t["tipo"] == 2 or t["mem"] >= 100 or t["est"] in ("cola", "pausa")]
     print(L("Pruebas:", "Tests:") if v else L("Ninguna prueba en marcha.", "No tests running."))
     for t in v: print(f"  {pal(t['est']):9}{pal(t['clase']):13}{t['proy'][:20]:21}{tam(t['mem']):>8}{dura(t['seg']):>12}  {t['cli']:9} {t['id']}  {t['orden'][:70]}")
@@ -93,15 +94,7 @@ def abrir(q):
         if not r: print(L("No encuentro ningún chat así.", "I can't find a chat like that.")); return 1
         c = r[0]
     if c.get("est"): print(L("Ese chat ya está abierto.", "That chat is already open.")); return 1
-    print(L(f"{ch.NOMBRE[c['cli']]} en {c['cwd']}: {c.get('titulo', '')}", f"{ch.NOMBRE[c['cli']]}  in {c['cwd']}: {c.get('titulo', '')}")); os.chdir(c["cwd"])
-    os.execv(SH, [SH, "--chat", c["clave"], "--", *ch.orden(c)])
-
-
-def barre_tmp():
-    """Una vez al día, borra lo que las pruebas dejaron hace más de 3 días en su propia carpeta temporal del disco."""
-    m = f"{ESTADO}/barrido"
-    if os.path.exists(m) and time.time() - os.path.getmtime(m) < 86400: return
-    open(m, "w").close(); subprocess.run(["systemd-tmpfiles", "--user", "--clean", "-"], input=f"d /var/tmp/blazt-{os.getuid()} 0700 - - 3d\n", text=True, stderr=subprocess.DEVNULL)
+    print(L(f"{ch.NOMBRE[c['cli']]} en {c['cwd']}: {c.get('titulo', '')}", f"{ch.NOMBRE[c['cli']]}  in {c['cwd']}: {c.get('titulo', '')}")); os.chdir(c["cwd"]); w.ejecuta(ch.orden(c), BLAZT_CHAT=c["clave"])
 
 
 def idioma(r):
@@ -120,13 +113,16 @@ def main(a):
     o = INGLES.get(o, o)
     if o in ORDENES: return ORDENES[o](r)
     if o == "": from .terminal import abre; return abre()
-    if o == "registrar": from . import chats as ch; ch.importa(); ch.registra(); barre_tmp(); return 0
+    if o == "registrar": from . import chats as ch; ch.importa(); ch.registra(); return 0
+    if o == "_guardian": from .guardian import main as g; return g(bool(r))
+    if o == "_chat" and len(r) > 1: k, *r = r; w.ejecuta(r, **({"BLAZT_CHAT": k} if k != "-" else {"BLAZT_OFF": "1"}))       # «-»: nada que vigilar
     if o == "_inicio": from .terminal import inicio; return inicio()
     if o == "_copia": from .terminal import copia; return copia()
     if o == "_pega" and r: from .terminal import pega; return pega(r[0])
     if o == "_enlace": from .terminal import enlace; return enlace()
     if o == "_examina": from .terminal import examina; return examina()
     if o == "_recarga": from .terminal import recarga; return recarga()
+    if o == "_arranca": from .terminal import servidor; return servidor(*r)
     if o == "_uso": from .cuota import mira_uso; return mira_uso()
     if o == "telegram":
         from . import continua as co, telegram as tg
@@ -141,11 +137,11 @@ def main(a):
     if o == "chats": return chats()
     if o == "historial": return historial(int(r[0]) if r and r[0].isdigit() else 20)
     if o == "abrir" and r: return abrir(" ".join(r))
-    if o == "run" and r: os.execv(SH, [SH, "--pesado", *r])
+    if o == "run" and r: from .guardian import turno; return turno(r)
     if o in ("pausa", "sigue", "para") and r: print(pide({"pausa": "PAUSAR ", "sigue": "SEGUIR ", "para": "PARA "}[o] + r[0])); return 0
     if o == "eventos":
         n = int(r[0]) if r and r[0].isdigit() else 20
-        ls = sorted((lee(f"{ESTADO}/eventos.log") or lee(f"{RUN}/eventos")).splitlines() + lee(RESCATE).splitlines(), key=lambda l: l[:19])
+        ls = sorted((lee(f"{ESTADO}/eventos.log") or lee(f"{RUN}/eventos")).splitlines(), key=lambda l: l[:19])
         print("\n".join("  ".join(pal(x) for x in l.split("\t") if x) for l in ls[-n:]) or L("Aún no ha pasado nada.", "Nothing has happened yet.")); return 0
     if o in ("instalar", "desinstalar", "comprobar"): from . import instalar as i; return getattr(i, o)()
     print(USO); return 0 if o in ("ayuda", "help", "-h", "--help") else 2

@@ -1,16 +1,17 @@
-#!/usr/bin/env python3
-"""Pruebas de blazt. Usan un cgroup propio y una memoria simulada: no tocan nada de lo que haya en marcha."""
-import json, os, random, re, shutil, signal, socket, subprocess, tempfile, threading, time, unittest
+#!/usr/bin/python3
+"""Pruebas del guardián. Los agentes son de mentira y la memoria también, y solo mira lo que cuelga de estas pruebas: no toca nada de lo que tengas abierto."""
+import json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, time, unittest
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-D, SH = f"{RAIZ}/build/blaztd", f"{RAIZ}/build/blazt-sh"
-LIMPIO = {k: v for k, v in os.environ.items() if not k.startswith(("BLAZT", "CLAUDE", "CODEX", "LC_")) and k != "TMPDIR"} | {"LANG": "es_ES.UTF-8"}
+sys.path.insert(0, RAIZ)
+from blaztlib import clasifica as cl, windows as w
+T = w.posix(w.entorno()["LOCALAPPDATA"]) + "/blazt/pruebas"; os.makedirs(T, exist_ok=True)      # aparte de lo tuyo, y con un camino corto: ahí va un zócalo
+BLAZT, AG = f"{RAIZ}/blazt", f"{T}/claude.exe"                                     # el agente de mentira es node con otro nombre
+if not os.path.exists(AG): shutil.copy("/c/Program Files/nodejs/node.exe", AG + ".n"); os.replace(AG + ".n", AG)
 
 
-def clasifica(orden):
-    r = subprocess.run([SH, "--clasifica", orden], capture_output=True, text=True, env=LIMPIO).stdout.rstrip("\n")
-    t, clase, mb, firma, visto, resto = r.split("\t", 5)
-    return t, clase, int(mb), firma, resto, visto
+def clasifica(orden, ps=False):
+    r = orden if ps else cl.orden_original(orden); c = cl.clasifica(r, ps); return cl.TIPOS[c.tipo], c.clase, c.mb, c.firma, r, cl.ensena(r)
 
 
 class Clasificador(unittest.TestCase):
@@ -72,302 +73,152 @@ class Clasificador(unittest.TestCase):
         letras = "ab '\"\\$(){}<>|&;\n#=-EOF " + chr(96)
         for _ in range(1500):
             s = "".join(random.choice(letras) for _ in range(random.randint(0, 80)))
-            self.assertEqual(subprocess.run([SH, "--clasifica", s], capture_output=True, env=LIMPIO).returncode, 0, repr(s))
+            clasifica(s)
+
+    def test_powershell(self):
+        for orden, espera in {"cd C:\\x; npx vitest run": ("pesado", "vitest"), ".\\scripts\\run-tests.ps1 -All": ("pesado", "guion"), "& 'C:\\Program Files\\nodejs\\npm.cmd' test": ("pesado", "pruebas"), "Get-ChildItem -Recurse | Select-String vitest": ("ligero",),
+                              "powershell -NoProfile -File .\\tests\\todo.ps1": ("pesado", "guion"), "npm run dev": ("servidor", "servidor"), "cmd /c npm test": ("pesado", "pruebas"), "node_modules\\.bin\\vitest.cmd run": ("pesado", "vitest"),
+                              "$env:CI=1; npx playwright test": ("pesado", "playwright"), "dotnet test": ("pesado", "make"), "$r = npm test": ("pesado", "pruebas"), "Start-Process npm -ArgumentList 'run dev'": ("ligero",)}.items():
+            with self.subTest(orden=orden): self.assertEqual(clasifica(orden, True)[:len(espera)], espera)
+
+
+AGENTE = r"""// Hace de claude.exe: lanza una orden como él y enseña lo que saca
+const {spawn} = require('child_process'), [,, como, orden] = process.argv, env = {...process.env}; let p;
+if (como === 'bash') p = spawn('C:\\Program Files\\Git\\bin\\bash.exe', ['-c', `source /x/.claude/shell-snapshots/s.sh 2>/dev/null || true && eval '${orden.replace(/'/g, `'"'"'`)}' < /dev/null && pwd -P >| /dev/null`], {env, stdio: ['ignore', 'pipe', 'pipe']});
+else if (como === 'ps') p = spawn('C:\\Windows\\System32\\cmd.exe', ['/d', '/s', '/c', '"chcp 65001 >nul & powershell -NoProfile -NonInteractive -Command "Invoke-Expression $env:CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT; exit $LASTEXITCODE""'], {env: {...env, CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT: orden}, windowsVerbatimArguments: true, stdio: ['ignore', 'pipe', 'pipe']});
+else p = spawn('C:\\Program Files\\Git\\bin\\bash.exe', ['-c', orden], {env, stdio: ['ignore', 'pipe', 'pipe']});       // un servidor MCP o un hook
+p.stdout.pipe(process.stdout); p.stderr.pipe(process.stdout); p.on('close', c => setTimeout(() => process.exit(c ?? 1), process.env.SIGUE || 0));
+"""
+PESADA = """const [,, mb, seg, dice, poco] = process.argv, v = []; if (!poco) for (let i = 0; i < mb / 10; i++) v.push(Buffer.alloc(10 << 20, 1));       // ocupa MB reales durante unos segundos
+if (poco) setInterval(() => v.length < mb / 100 && v.push(Buffer.alloc(100 << 20, 1)), 10);                       // o va creciendo, muy deprisa
+setTimeout(() => { if (dice) console.log(dice); process.exit(v.length < 0 ? 1 : 0) }, seg * 1000)
+"""
 
 
 class Banco:
-    """Guardián de verdad sobre un cgroup propio, con /proc/meminfo simulado."""
-
+    """Guardián de verdad que solo ve lo que cuelga de estas pruebas."""
     def __init__(self, conf=""):
-        self.dir = tempfile.mkdtemp(prefix="blazt-prueba-", dir=f"/run/user/{os.getuid()}")
-        self.unidad = "blazt-prueba-%d-%d" % (os.getpid(), int(time.time() * 1000) % 100000)
-        os.makedirs(f"{self.dir}/proc/pressure"); os.makedirs(f"{self.dir}/run"); os.makedirs(f"{self.dir}/estado")
-        open(f"{self.dir}/conf", "w").write("reserva_mb=2500\npausa_mb=1600\nparada_mb=900\nmax_pesados=2\n" + conf)
-        self.env = dict(LIMPIO, BLAZT_RUN=f"{self.dir}/run", BLAZT_STATE=f"{self.dir}/estado", BLAZT_PROC=f"{self.dir}/proc", BLAZT_CONF=f"{self.dir}/conf", BLAZT_DOCKER="/no/existe")
-        self.memoria(9000)
-        subprocess.run(["systemd-run", "--user", "-q", f"--unit={self.unidad}", "-p", "Delegate=cpu memory pids", "-p", "DelegateSubgroup=ancla", "-p", "Type=notify", "-p", "KillMode=control-group",
-                        f"--setenv=BLAZT_RUN={self.dir}/run", f"--setenv=BLAZT_STATE={self.dir}/estado", f"--setenv=BLAZT_CONF={self.dir}/conf", D, "--ancla"], check=True)
-        self.cg = open(f"{self.dir}/run/cgroup").read().strip()
-        self.d = None
-        self.guardian()
+        self.dir = tempfile.mkdtemp(prefix="blazt-g-", dir=T); self.d = None; self.ps = []
+        for x in ("run", "estado", "proc", "web"): os.makedirs(f"{self.dir}/{x}")
+        for f, t in (("conf", "reserva_mb=2500\npausa_mb=1600\nparada_mb=900\nmax_pesados=2\nregla = pesada.js | 200 | pesado\nregla = pide2500 | 2500 | pesado\nregla = sirve | 100 | servidor\n" + conf), ("estado/idioma", "es\n"), ("agente.js", AGENTE), ("web/pesada.js", PESADA), ("web/run_tests.js", PESADA)):
+            with open(f"{self.dir}/{f}", "w") as h: h.write(t)
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(("BLAZT", "CLAUDE", "CODEX"))}, "BLAZT_RUN": f"{self.dir}/run", "BLAZT_STATE": f"{self.dir}/estado", "BLAZT_PROC": f"{self.dir}/proc", "BLAZT_CONF": f"{self.dir}/conf", "BLAZT_SOLO": str(w.de_msys(os.getpid()))}
+        e = w.entorno(); self.suyo = {**{k: v for k, v in e.items() if k.upper() != "PATH"}, "PATH": ":".join(w.posix(x) for x in (e.get("Path") or e.get("PATH")).split(";") if x), "MSYSTEM": "MINGW64"}
+        self.memoria(9000); self.guardian()
 
     def guardian(self):
-        self.d = subprocess.Popen([D], env=self.env)
-        for _ in range(100):
-            if os.path.exists(f"{self.dir}/run/estado.json"): return
-            time.sleep(0.03)
+        f = f"{self.dir}/run/estado.json"; os.path.exists(f) and os.remove(f); self.d = subprocess.Popen([BLAZT, "_guardian"], env=self.env)
+        for _ in range(200):
+            if os.path.exists(f): return
+            time.sleep(.03)
         raise RuntimeError("el guardián no arranca")
 
-    def memoria(self, disp, full=0.0):
-        open(f"{self.dir}/proc/m", "w").write(f"MemTotal: {16000 * 1024} kB\nMemFree: 1 kB\nMemAvailable: {disp * 1024} kB\nSwapTotal: 4096000 kB\nSwapFree: 100 kB\nShmem: 1 kB\n")
-        os.rename(f"{self.dir}/proc/m", f"{self.dir}/proc/meminfo")
-        open(f"{self.dir}/proc/pressure/m", "w").write(f"some avg10={full:.2f} avg60=0.00 avg300=0.00 total=1\nfull avg10={full:.2f} avg60=0.00 avg300=0.00 total=1\n")
-        os.rename(f"{self.dir}/proc/pressure/m", f"{self.dir}/proc/pressure/memory")
+    def memoria(self, disp):
+        with open(f"{self.dir}/proc/n", "w") as f: json.dump(dict(total=16000, disp=disp), f)
+        os.replace(f"{self.dir}/proc/n", f"{self.dir}/proc/memoria.json")
 
-    def lanza(self, *args, **env):
-        return subprocess.Popen([SH, *args], env=dict(self.env, **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, cwd=self.dir)
+    def lanza(self, orden, como="bash", ses="ses-1", **mas):
+        p = subprocess.Popen([AG, w.nativa(f"{self.dir}/agente.js"), como, orden], env={**self.suyo, "CLAUDE_CODE_SESSION_ID": ses, **mas}, cwd=f"{self.dir}/web", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); self.ps.append(p); return p
 
-    def estado(self):
-        return json.load(open(f"{self.dir}/run/estado.json"))
+    def acaba(self, p, seg=25): s = p.communicate(timeout=seg)[0].decode("utf-8", "replace").replace("\r", ""); return s, p.returncode
+    def estado(self): return json.load(open(f"{self.dir}/run/estado.json"))
+    def ests(self): return sorted(t["est"] for t in self.estado()["trabajos"])
 
-    def espera(self, cond, seg=12, que=""):
+    def espera(self, cond, seg=15, que=""):
         fin = time.time() + seg
         while time.time() < fin:
             try:
-                r = cond(self.estado())
-                if r: return r
+                if r := cond(self.estado()): return r
             except (ValueError, FileNotFoundError): pass
-            time.sleep(0.05)
-        raise AssertionError(f"no pasó: {que or cond}; estado: {self.estado()['trabajos']}")
+            time.sleep(.05)
+        g = f"{self.dir}/estado/guardian.log"; raise AssertionError(f"no pasó: {que or cond}; estado: {self.estado()['trabajos']}\n{open(g).read()[-3000:] if os.path.exists(g) else ''}")
 
     def pide(self, txt):
-        s = socket.socket(socket.AF_UNIX); s.connect(f"{self.dir}/run/sock"); s.sendall((txt + "\n").encode())
-        b = b""
-        while (x := s.recv(65536)): b += x
-        s.close()
-        return b.decode()
+        s = socket.socket(socket.AF_UNIX); s.connect(f"{self.dir}/run/sock"); s.sendall((txt + "\n").encode()); b = b""
+        while x := s.recv(65536): b += x
+        s.close(); return b.decode()
 
     def cierra(self):
+        for p in self.ps:
+            if p.poll() is None: [w.mata(x) for x in w.arbol([w.de_msys(p.pid)], w.procesos())]; p.wait()
+            p.stdout.close()
         if self.d and self.d.poll() is None: self.d.terminate(); self.d.wait(5)
-        subprocess.run(["systemctl", "--user", "stop", self.unidad], stderr=subprocess.DEVNULL)
-        shutil.rmtree(self.dir, ignore_errors=True)
-
-
-COME = "python3 -c \"import time;x=bytearray(%d<<20);time.sleep(%s)\""     # ocupa MB reales durante N segundos
+        g = f"{self.dir}/estado/guardian.log"; mal = open(g).read() if os.path.exists(g) else ""; shutil.rmtree(self.dir, ignore_errors=True)
+        if mal: raise AssertionError("el guardián ha fallado por dentro:\n" + mal[-3000:])
 
 
 class Guardian(unittest.TestCase):
     def setUp(self): self.b = Banco(); self.addCleanup(self.b.cierra)
+    def corre(self, n=1, mb=100): return self.b.espera(lambda e: (v := [t for t in e["trabajos"] if t["est"] == "corre" and t["mem"] > mb]) and len(v) >= n and v, que=f"{n} en marcha")
 
     def test_transparente(self):
-        for orden, sal, cod in (("echo hola; exit 3", "hola\n", 3), ("printf 'a b' | cat; kill -TERM $$", "a b", -15), ("cat <<< dentro", "dentro\n", 0)):
-            p = self.b.lanza("--cli", "codex", "-c", orden)
-            self.assertEqual((p.communicate(timeout=5)[0], p.returncode), (sal, cod), orden)
-        def una(*con): t = time.time(); subprocess.run([*con, "-c", "true"], env=self.b.env, check=True); return time.time() - t
-        solo, con = map(sorted, zip(*((una("bash"), una(SH, "--cli", "codex")) for _ in range(40)))); self.assertLess(con[10] - solo[10], 0.02, "lo que añade blazt a cada orden; por turnos y sin contar las peores, para que no dependa de lo cargado que esté el ordenador")
-        self.b.espera(lambda e: not [n for n in os.listdir(self.b.cg + "/trabajos") if n.startswith("t-")], que="limpia los cgroups")
-
-    def test_argumentos_de_bash_c(self):
-        p = subprocess.run([SH, "--cli", "codex", "-c", 'echo "$0|$1|$2"', "cero", "a b", "c"], env=self.b.env, capture_output=True, text=True)
-        self.assertEqual(p.stdout, "cero|a b|c\n")
-
-    def test_bash_env_no_hace_bucle(self):
-        casa = f"{self.b.dir}/casa"; os.makedirs(f"{casa}/.local/lib/blazt"); os.makedirs(f"{casa}/bin")
-        for n in ("blazt-sh", "bashenv.sh"): shutil.copy2(f"{RAIZ}/build/{n}", f"{casa}/.local/lib/blazt/{n}")
-        with open(f"{casa}/bin/claude", "w") as f: f.write("#!/bin/sh\n/bin/bash -c 'cat /proc/self/cgroup; echo \"$0,$1\"' cero uno; exit 0\n")
-        os.chmod(f"{casa}/bin/claude", 0o755); env = dict(self.b.env, HOME=casa, BASH_ENV=f"{casa}/.local/lib/blazt/bashenv.sh")
-        for orden in ([f"{casa}/bin/claude"], ["/bin/bash", "-c", "cat /proc/self/cgroup; bash -c 'echo \"$0,$1\"' cero uno"]):
-            p = subprocess.run(orden, env=env, capture_output=True, text=True, timeout=5)
-            self.assertRegex(p.stdout, r"/trabajos/t-\w+-\d+\ncero,uno\n$")
-        os.remove(f"{casa}/.local/lib/blazt/blazt-sh")
-        self.assertEqual(subprocess.run(["/bin/bash", "-c", "echo igual"], env=env, capture_output=True, text=True, timeout=5).stdout, "igual\n")
-        os.symlink("/bin/bash", f"{casa}/.local/lib/blazt/blazt-sh")               # aunque el envoltorio volviera a llamar a bash, solo se pasa una vez
-        self.assertEqual(subprocess.run(["/bin/bash", "-c", "echo una"], env=env, capture_output=True, text=True, timeout=5).stdout, "una\n")
-
-    def test_entrada_y_entorno(self):
-        p = subprocess.run([SH, "--cli", "codex", "-c", "read x; echo $x-$BLAZT_JOB; cat /proc/self/oom_score_adj; cat /proc/self/cgroup"], env=self.b.env, input="abc\n", capture_output=True, text=True)
-        self.assertRegex(p.stdout, r"^abc-\w+-\d+\n800\n0::.*/trabajos/t-\w+-\d+\n$")
-
-    def test_sin_guardian_funciona_igual(self):
-        self.b.d.kill(); self.b.d.wait()
-        p = self.b.lanza("--cli", "codex", "-c", "echo sigue; exit 4")
-        self.assertEqual((p.communicate(timeout=5)[0], p.returncode), ("sigue\n", 4))
-        p = subprocess.run([SH, "--cli", "codex", "-c", "echo ok"], env=dict(LIMPIO, BLAZT_RUN="/no/existe"), capture_output=True, text=True)
-        self.assertEqual((p.stdout, p.returncode), ("ok\n", 0))
-
-    def test_guardian_atascado_no_bloquea(self):
-        self.b.d.send_signal(signal.SIGSTOP)
-        t = time.time(); p = self.b.lanza("--cli", "codex", "-c", "echo sigue"); s = p.communicate(timeout=8)[0]
-        self.b.d.send_signal(signal.SIGCONT)
-        self.assertEqual(s, "sigue\n"); self.assertLess(time.time() - t, 3)
+        for como, orden, sal, cod in (("bash", "echo hola; exit 3", "hola\n", 3), ("bash", "printf 'a b' | cat", "a b", 0), ("bash", "node pesada.js 10 0 'ya está'", "ya está\n", 0), ("ps", "Write-Output hola; cmd /c exit 4", "hola\n", 4), ("ps", "node pesada.js 10 1 bien", "bien\n", 0)):
+            with self.subTest(orden=orden): self.assertEqual(self.b.acaba(self.b.lanza(orden, como)), (sal, cod))
 
     def test_cola_por_turnos(self):
-        a = self.b.lanza("--pesado", "--mem", "300", "--", "sleep", "4"); time.sleep(.15)
-        b = self.b.lanza("--pesado", "--mem", "300", "--", "sleep", "6"); time.sleep(.15)
-        c = self.b.lanza("--pesado", "--mem", "300", "--", "echo", "tercera")
-        self.b.espera(lambda e: [t["est"] for t in e["trabajos"]].count("cola") == 1, que="la tercera espera")
-        self.assertIsNone(c.poll())
-        s = c.communicate(timeout=10)[0]
-        self.assertIn("EN COLA (puesto 1)", s); self.assertIn("EMPIEZA tras", s); self.assertTrue(s.endswith("tercera\n"))
-        self.assertIsNotNone(a.poll()); self.assertIsNone(b.poll()); b.communicate()
+        a = self.b.lanza("node pesada.js 150 5"); self.corre(); b = self.b.lanza("node pesada.js 150 11"); self.corre(2); c = self.b.lanza("node pesada.js 10 1 tercera"); time.sleep(.5); d = self.b.lanza("node pesada.js 10 1 cuarta", "ps")
+        self.b.espera(lambda e: self.b.ests().count("cola") == 2, que="la tercera y la cuarta esperan"); self.assertIsNone(c.poll()); s = self.b.acaba(c)[0]
+        self.assertIn("[blazt] EN COLA (puesto 1).", s); self.assertIn("EMPIEZA tras", s); self.assertTrue(s.endswith("tercera\n"), s); self.assertIsNotNone(a.poll()); s = self.b.acaba(d)[0]; self.assertIn("EN COLA", s); self.assertTrue(s.endswith("cuarta\n"), s); self.assertIsNone(b.poll()); self.b.acaba(b)
+        self.b.espera(lambda e: not e["trabajos"], que="no queda nada apuntado")
 
     def test_no_arranca_si_no_cabe(self):
-        self.b.memoria(3400)
-        a = self.b.lanza("--pesado", "--mem", "300", "--", "sleep", "30"); self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "corre"])
-        b = self.b.lanza("--pesado", "--mem", "2500", "--", "echo", "entra"); time.sleep(2.5)
-        self.assertIsNone(b.poll()); self.b.memoria(9000)
-        s = b.communicate(timeout=6)[0]; self.assertIn("suele pedir 2,4 GB", s); self.assertIn("entra", s); os.killpg(a.pid, signal.SIGKILL)
+        self.b.memoria(3400); self.b.lanza("node pesada.js 150 30"); self.corre(); b = self.b.lanza("node pesada.js 10 1 entra # pide2500"); time.sleep(3); self.assertIsNone(b.poll()); self.b.memoria(9000)
+        s = self.b.acaba(b)[0]; self.assertIn("suele pedir 2,4 GB", s); self.assertIn("entra", s)
 
     def test_cancelar_en_cola(self):
-        self.b.memoria(1700)
-        a = self.b.lanza("--pesado", "--mem", "2500", "--", "echo", "no"); self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "cola"])
-        os.killpg(a.pid, signal.SIGTERM); self.assertNotIn("no\n", a.communicate(timeout=3)[0])
-        self.b.espera(lambda e: not e["trabajos"], que="la cola se vacía")
+        self.b.memoria(1700); a = self.b.lanza("node pesada.js 10 2 no # pide2500"); self.b.espera(lambda e: self.b.ests() == ["cola"])
+        ps = w.procesos(); [w.mata(x) for x in w.arbol([w.de_msys(a.pid)], ps)]; self.assertNotIn("no\n", self.b.acaba(a)[0]); self.b.espera(lambda e: not e["trabajos"], que="la cola se vacía")
 
     def test_pausa_la_ultima_y_reanuda(self):
-        a = self.b.lanza("--pesado", "--mem", "200", "--", "bash", "-c", COME % (150, 7)); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 120])
-        b = self.b.lanza("--pesado", "--mem", "200", "--", "bash", "-c", COME % (170, 3)); self.b.espera(lambda e: len([t for t in e["trabajos"] if t["mem"] > 120]) == 2)
-        self.b.memoria(1300)
-        t = self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "pausa"], que="pausa")
-        self.assertGreater(t[0]["mem"], 160)
-        self.assertEqual(open(f"{self.b.cg}/trabajos/t-{t[0]['id']}/cgroup.freeze").read().strip(), "1")
-        self.b.memoria(9000)
-        s = b.communicate(timeout=15)[0]
-        self.assertEqual(b.returncode, 0); self.assertIn("PAUSADO: solo quedan 1,3 GB libres", s); self.assertIn("llegó antes", s); self.assertIn("REANUDADO", s); self.assertIn("tiempo agotado", s)
-        self.assertEqual(a.communicate(timeout=10)[0], ""); self.assertEqual(a.returncode, 0)
+        a = self.b.lanza("node pesada.js 150 11"); self.corre(); b = self.b.lanza("node pesada.js 170 4 fin"); self.corre(2, 140); self.b.memoria(1300); t = self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "pausa"], que="pausa")[0]
+        self.assertGreater(t["mem"], 160); time.sleep(5); self.assertIsNone(b.poll(), "está quieta de verdad"); self.b.memoria(9000); s, cod = self.b.acaba(b)
+        self.assertEqual(cod, 0); [self.assertIn(x, s) for x in ("PAUSADO: solo quedan 1,3 GB libres", "llegó antes", "REANUDADO", "tiempo agotado", "fin\n")]; self.assertEqual(self.b.acaba(a), ("", 0))
 
     def test_para_y_explica(self):
-        a = self.b.lanza("--pesado", "--mem", "200", "--", "bash", "-c", COME % (260, 60)); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 230])
-        self.b.memoria(600)
-        s = a.communicate(timeout=6)[0]
-        self.assertEqual(a.returncode, 137); self.assertIn("PARADO a propósito", s); self.assertIn("solo quedaban 600 MB libres", s); self.assertIn("Qué hacer", s)
+        for como in ("bash", "ps"):
+            a = self.b.lanza("node pesada.js 260 60", como); self.corre(1, 230); self.b.memoria(600); s, cod = self.b.acaba(a, 8); self.b.memoria(9000)
+            self.assertEqual(cod, 137); [self.assertIn(x, s) for x in ("PARADO a propósito", "solo quedaban 600 MB libres", "Qué hacer")]; self.b.espera(lambda e: not e["trabajos"])
 
     def test_en_ingles(self):
-        """Con el guardián en marcha, basta con decírselo: ni se reinicia ni suelta lo que está en cola."""
-        a = self.b.lanza("--pesado", "--mem", "200", "--", "bash", "-c", COME % (260, 60)); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 230]); self.assertEqual(self.b.estado()["nivel_txt"], "tranquilo")
+        """Con el guardián en marcha, basta con decírselo."""
+        a = self.b.lanza("node pesada.js 260 60"); self.corre(1, 230); self.assertEqual(self.b.estado()["nivel_txt"], "tranquilo")
         with open(f"{self.b.dir}/estado/idioma", "w") as f: f.write("en\n")
-        self.b.pide("IDIOMA"); self.b.espera(lambda e: e["nivel_txt"] == "fine")
-        b = self.b.lanza("--pesado", "--mem", "9000", "--", "true"); self.b.espera(lambda e: "cola" in [t["est"] for t in e["trabajos"]]); time.sleep(1.6); b.terminate(); s = b.communicate(timeout=6)[0]; self.assertIn("[blazt] QUEUED (position 1). ", s); self.assertRegex(s, r"\d\.\d GB free and this command usually needs 8\.8 GB\. Now running: “"); self.assertIn("It starts by itself", s)
-        self.b.memoria(600); s = a.communicate(timeout=6)[0]; self.assertIn("STOPPED on purpose", s); self.assertIn("Reason: only 600 MB were free and this command was using", s); self.assertIn("What to do: do not repeat it as it is", s)
+        self.b.pide("IDIOMA"); self.b.espera(lambda e: e["nivel_txt"] == "fine"); self.b.memoria(600); s = self.b.acaba(a, 8)[0]; [self.assertIn(x, s) for x in ("STOPPED on purpose", "Reason: only 600 MB were free", "What to do: do not repeat it as it is")]
         ev = [l for l in open(f"{self.b.dir}/run/eventos") if "\tpara\t" in l][-1]; self.assertRegex(ev, r"\tpara\t“.*” in \S+ \(claude\)\tonly 600 MB were free"); self.assertNotRegex(s + ev, "[áéíóúñ«»]")
 
-    def test_el_aviso_no_lleva_la_orden(self):
-        avisos, prog = f"{self.b.dir}/avisos", f"{self.b.dir}/aviso"; open(prog, "w").write(f'#!/bin/sh\nprintf "%s\\n" "$1" >> {avisos}\n'); os.chmod(prog, 0o755)
-        self.b.d.terminate(); self.b.d.wait(5); os.path.exists(f"{self.b.dir}/run/estado.json") and os.unlink(f"{self.b.dir}/run/estado.json"); open(f"{self.b.dir}/conf", "a").write(f"aviso_cmd = {prog}\n"); self.b.guardian()
-        lee = lambda: open(avisos).read().splitlines() if os.path.exists(avisos) else []
-        a = self.b.lanza("--cli", "claude", "--pesado", "--mem", "200", "--", "bash", "-c", "X=clave-privada; " + COME % (260, 60)); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 230])
-        self.b.memoria(600); a.communicate(timeout=6); self.b.memoria(9000); self.b.espera(lambda e: not e["trabajos"]); time.sleep(.3)
-        self.assertEqual(len(lee()), 1); self.assertRegex(lee()[0], r"^blazt ha parado una prueba de \S+ \(claude\): solo quedaban 600 MB libres y este comando usaba .* El agente ya sabe por qué y cómo seguir\.$"); self.assertNotIn("clave-privada", lee()[0])
-        for k, v in (("memory.max", 200 << 20), ("memory.high", 200 << 20), ("memory.swap.max", 0)): open(f"{self.b.cg}/trabajos/{k}", "w").write(str(v))
-        p = self.b.lanza("--cli", "codex", "-c", "python3 -c 'x=bytearray(400<<20)'; echo despues"); self.assertIn("PARADO por el límite de memoria", p.communicate(timeout=30)[0]); time.sleep(.3)
-        self.assertEqual(len(lee()), 2); self.assertRegex(lee()[1], r"^blazt ha visto cortarse una prueba de \S+ \(codex\): llegó a su tope de memoria tras "); self.assertIn("llegó a su tope", open(f"{self.b.dir}/run/eventos").read())
-        c = self.b.lanza("--pesado", "--", "sleep", "30"); t = self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "corre"])[0]; self.b.pide("PARA " + t["id"]); c.wait(5); time.sleep(.3)
-        self.assertEqual(len(lee()), 2, "lo que paras tú a mano no hace falta contártelo")
+    def test_el_tope_lo_cumple_windows(self):
+        """Todas juntas no pasan de su parte, aunque crezcan de golpe entre dos miradas. Y los ajustes se leen solos al cambiarlos."""
+        self.b.lanza("sleep 40", "mcp"); open(f"{self.b.dir}/conf", "a").write("tope_pruebas_pct = 10\n"); time.sleep(1.5); a = self.b.lanza("node pesada.js 3000 6 entera crece"); s, cod = self.b.acaba(a); self.assertNotEqual(cod, 0, s); self.assertNotIn("entera", s); s += self.b.acaba(self.b.lanza("sleep 1; echo x"))[0]; self.assertRegex(s, "llegó al límite de memoria|se quedó sin memoria")
 
     def test_para_lo_que_dejo_abierto_y_avisa_despues(self):
-        a = self.b.lanza("--cli", "claude", "--pesado", "--", "bash", "-c", (COME % (260, 90)) + " & sleep 2", CLAUDE_CODE_SESSION_ID="ses-1")
-        self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 230]); a.wait(8)
-        self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "resto"], que="queda un resto")
-        self.b.memoria(600); self.b.espera(lambda e: not e["trabajos"], que="cierra el resto"); self.b.memoria(9000)
-        otra = subprocess.run([SH, "--cli", "claude", "-c", "echo x; : pwd -P"], env=dict(self.b.env, CLAUDE_CODE_SESSION_ID="ses-2"), capture_output=True, text=True)
-        self.assertEqual(otra.stderr, "")
-        mia = subprocess.run([SH, "--cli", "claude", "-c", "echo x; : pwd -P"], env=dict(self.b.env, CLAUDE_CODE_SESSION_ID="ses-1"), capture_output=True, text=True)
-        self.assertIn("AVISO: he cerrado los procesos que seguían abiertos", mia.stderr); self.assertEqual(mia.stdout, "x\n")
+        self.b.lanza("node pesada.js 260 90 >/dev/null 2>&1 & sleep 2", SIGUE="60000"); self.corre(1, 230); self.b.espera(lambda e: self.b.ests() == ["resto"], que="queda un resto"); self.b.memoria(600); self.b.espera(lambda e: not e["trabajos"], que="cierra el resto"); self.b.memoria(9000)
+        self.assertNotIn("AVISO", self.b.acaba(self.b.lanza("sleep 1; echo x", ses="ses-2"))[0]); s = self.b.acaba(self.b.lanza("sleep 1; echo x"))[0]; self.assertIn("AVISO: he cerrado los procesos que seguían abiertos", s); self.assertTrue(s.endswith("x\n"))
+
+    def test_lo_que_no_es_una_orden_no_se_toca(self):
+        """Los servidores MCP y los hooks también cuelgan del agente, y también se abren con bash."""
+        m = self.b.lanza("node pesada.js 150 5 mcp", "mcp"); time.sleep(3); self.assertEqual(self.b.estado()["trabajos"], []); self.assertEqual(self.b.acaba(m), ("mcp\n", 0))
 
     def test_servidor_no_ocupa_turno(self):
-        s = [self.b.lanza("--cli", "codex", "-c", "sleep 20; uvicorn --version >/dev/null 2>&1") for _ in range(3)]
-        time.sleep(.5); p = self.b.lanza("--pesado", "--mem", "300", "--", "echo", "pasa")
-        self.assertEqual(p.communicate(timeout=3)[0], "pasa\n")
-        for x in s: os.killpg(x.pid, signal.SIGKILL)
-
-    def test_tope_del_kernel_sin_guardian(self):
-        self.b.d.kill(); self.b.d.wait()
-        for k, v in (("memory.max", 200 << 20), ("memory.high", 200 << 20), ("memory.swap.max", 0)): open(f"{self.b.cg}/trabajos/{k}", "w").write(str(v))
-        p = self.b.lanza("--cli", "codex", "-c", "python3 -c 'x=bytearray(400<<20)'; echo despues"); s = p.communicate(timeout=30)[0]
-        self.assertEqual(p.returncode, 137); self.assertIn("PARADO por el límite de memoria", s); self.assertNotIn("despues", s)
+        for _ in range(3): self.b.lanza("sleep 25; : sirve")
+        self.b.espera(lambda e: self.b.ests().count("corre") == 3); self.assertEqual(self.b.acaba(self.b.lanza("node pesada.js 10 0 pasa"), 8), ("pasa\n", 0))
 
     def test_ordenes_del_panel(self):
-        a = self.b.lanza("--pesado", "--", "bash", "-c", COME % (120, 60)); t = self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 100])[0]
-        self.assertEqual(self.b.pide("PAUSAR " + t["id"]), "en pausa\n"); time.sleep(4)
-        self.assertEqual(self.b.estado()["trabajos"][0]["est"], "pausa")          # una pausa manual no se levanta sola
-        self.assertEqual(self.b.pide("SEGUIR " + t["id"]), "reanudado\n"); self.assertEqual(self.b.pide("PARA " + t["id"]), "parado\n")
-        self.assertIn("lo has pedido tú", a.communicate(timeout=5)[0]); self.assertIn("no encuentro", self.b.pide("PARA nada"))
+        a = self.b.lanza("node pesada.js 120 60"); t = self.corre()[0]; self.assertEqual(self.b.pide("PAUSAR " + t["id"]), "en pausa\n"); time.sleep(4); self.assertEqual(self.b.ests(), ["pausa"], "una pausa manual no se levanta sola")
+        self.assertEqual(self.b.pide("SEGUIR " + t["id"]), "reanudado\n"); self.assertEqual(self.b.pide("PARA " + t["id"]), "parado\n"); self.assertIn("lo has pedido tú", self.b.acaba(a, 8)[0]); self.assertIn("no encuentro", self.b.pide("PARA nada"))
 
-    def test_reinicio_del_guardian(self):
-        a = self.b.lanza("--pesado", "--", "bash", "-c", (COME % (120, 5)) + "; echo fin"); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 100])
-        self.b.d.kill(); self.b.d.wait(); os.unlink(f"{self.b.dir}/run/estado.json"); self.b.guardian()
-        self.assertEqual(len(self.b.espera(lambda e: e["trabajos"], que="lo adopta")), 1)
-        self.assertEqual(a.communicate(timeout=10)[0], "fin\n"); self.b.espera(lambda e: not e["trabajos"])
-
-    def test_matar_una_pausada_desde_la_cli(self):
-        a = self.b.lanza("--pesado", "--", "sleep", "60"); t = self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "corre"])[0]
-        self.b.pide("PAUSAR " + t["id"]); os.killpg(a.pid, signal.SIGTERM); a.communicate(timeout=4)
-        self.b.espera(lambda e: not e["trabajos"], que="no deja nada congelado")
+    def test_si_muere_el_guardian(self):
+        """Lo que estaba en marcha sigue, y el siguiente despierta lo que quedó quieto."""
+        a = self.b.lanza("node pesada.js 120 6 fin"); t = self.corre()[0]; self.b.pide("PAUSAR " + t["id"]); time.sleep(.5); w.mata(w.de_msys(self.b.d.pid)); self.b.d.wait(); self.b.guardian(); s, cod = self.b.acaba(a); self.assertEqual((s.split("\n", 1)[1], cod), ("fin\n", 0))
+        b = self.b.lanza("node pesada.js 120 7 otra"); self.corre(); w.mata(w.de_msys(self.b.d.pid)); self.b.d.wait(); self.assertEqual(self.b.acaba(self.b.lanza("echo sin nadie; exit 4")), ("sin nadie\n", 4)); self.b.guardian(); self.assertEqual(len(self.corre()), 1, "lo adopta"); self.assertEqual(self.b.acaba(b), ("otra\n", 0))
 
     def test_aprende(self):
-        for _ in range(2):
-            p = self.b.lanza("--pesado", "--mem", "2000", "--", "bash", "-c", (COME % (420, 1.5)) + " #curva"); p.communicate(timeout=15)
-        a = self.b.lanza("--pesado", "--mem", "2000", "--", "bash", "-c", (COME % (420, 9)) + " #curva"); self.b.espera(lambda e: [t for t in e["trabajos"] if t["mem"] > 400])
-        self.assertGreaterEqual(self.b.estado()["trabajos"][0]["suele"], 1); os.killpg(a.pid, signal.SIGKILL)
+        for _ in range(2): self.b.acaba(self.b.lanza("node run_tests.js 10 1.5")); time.sleep(.6)
+        x = [self.b.lanza("node pesada.js 150 20") for _ in range(2)]; self.corre(2); self.assertEqual(self.b.acaba(self.b.lanza("node run_tests.js 10 1 pasa"), 8), ("pasa\n", 0), "dos veces bien y sin gastar: ya no hace cola"); del x
 
-    def cola(self, orden, **env):
-        """¿Hace cola esa orden cuando ya hay dos pesadas en marcha?"""
-        o = [self.b.lanza("--pesado", "--mem", "100", "--", "sleep", "30") for _ in range(2)]; self.b.espera(lambda e: [t["est"] for t in e["trabajos"]].count("corre") == 2)
-        p = self.b.lanza("--cli", "codex", "-c", orden, **env); time.sleep(.6); r = p.poll() is None
-        for x in (*o, p): os.killpg(x.pid, signal.SIGKILL) if x.poll() is None else None; x.communicate()
-        self.b.espera(lambda e: not e["trabajos"]); return r
-
-    def test_aprende_solo_de_lo_que_acaba_bien(self):
-        with open(f"{self.b.dir}/run_tests.py", "w") as f: f.write("import sys; sys.exit(len(sys.argv) - 1)\n")
-        for _ in range(3): self.b.lanza("--cli", "codex", "-c", "python3 run_tests.py falla").communicate(timeout=5)
-        self.assertTrue(self.cola("python3 run_tests.py"), "fallar enseguida no dice que sea ligera")
-        for _ in range(2): self.assertEqual(self.b.lanza("--cli", "codex", "-c", "python3 run_tests.py").wait(5), 0)
-        time.sleep(.3); self.assertFalse(self.cola("python3 run_tests.py"), "dos veces bien y sin gastar: ya no hace cola")
-
-    def docker(self, guion):
-        os.makedirs(f"{self.b.dir}/bin", exist_ok=True)
-        with open(f"{self.b.dir}/bin/docker", "w") as f: f.write("#!/bin/sh\n" + guion + "\n")
-        os.chmod(f"{self.b.dir}/bin/docker", 0o755); return dict(PATH=f"{self.b.dir}/bin:{os.environ['PATH']}")
-
-    def test_docker_gasta_fuera_y_no_se_aprende(self):
-        env = self.docker("true")
-        for _ in range(3): self.b.lanza("--cli", "codex", "-c", "docker build .", **env).communicate(timeout=5)
-        self.assertTrue(self.cola("docker build .", **env), "que el cliente gaste poco no significa que construir sea ligero")
-
-    def docker_de_mentira(self, cont, mudo=lambda: False):
-        """Contenedores inventados, {id: (nombre, límite, MB)}, y quien contesta por Docker. Devuelve lo que se le va pidiendo."""
-        self.b.d.terminate(); self.b.d.wait(5); os.path.exists(f"{self.b.dir}/run/estado.json") and os.unlink(f"{self.b.dir}/run/estado.json"); cgs, sock, pedido = f"{self.b.dir}/cgd", f"{self.b.dir}/docker.sock", []
-        for i, (_, _, mb) in cont.items():
-            os.makedirs(f"{cgs}/docker-{i}.scope"); open(f"{cgs}/docker-{i}.scope/memory.stat", "w").write(f"anon {mb << 20}\nfile 0\nshmem 0\n"); open(f"{cgs}/docker-{i}.scope/memory.swap.current", "w").write("0\n")
-        def sirve():
-            while True:
-                try: c, _ = s.accept()
-                except OSError: return
-                q = c.recv(4096).decode().split()[:2]; pedido.append(q); nom, lim, _ = cont[q[1].split("/")[2]]
-                if q[0] != "GET": open(f"{self.b.dir}/muerto", "w").close(); c.sendall(b"HTTP/1.0 204 No Content\r\n\r\n")
-                elif mudo(): c.sendall(b"HTTP/1.0 500 Internal Server Error\r\n\r\n")
-                else: c.sendall(("HTTP/1.0 200 OK\r\n\r\n" + json.dumps({"Name": "/" + nom, "HostConfig": {"Memory": lim}, "Labels": {"com.docker.compose.project": "tienda", "com.docker.compose.service": "backend"}}, separators=(",", ":"))).encode())
-                c.close()
-        s = socket.socket(socket.AF_UNIX); s.bind(sock); s.listen(8); threading.Thread(target=sirve, daemon=True).start(); self.addCleanup(s.close)
-        self.b.env.update(BLAZT_DOCKER=sock, BLAZT_DOCKER_CG=cgs); self.b.guardian(); return pedido
-
-    def test_para_un_contenedor_y_se_lo_dice_a_quien_lo_usa(self):
-        id_ = "a" * 64; pedido = self.docker_de_mentira({id_: ("tienda-backend-1", 0, 2000), "b" * 64: ("base-de-datos", 1 << 30, 3000)})
-        self.b.espera(lambda e: sorted(k["nombre"] for k in e["contenedores"]) == ["base-de-datos", "tienda-backend-1"], que="sabe cómo se llaman")
-        env = self.docker(f"while [ ! -e {self.b.dir}/muerto ]; do sleep .1; done; exit 137")
-        p = self.b.lanza("--cli", "claude", "-c", "docker exec tienda-backend-1 pytest -q; : pwd -P", **env); self.b.espera(lambda e: [t for t in e["trabajos"] if t["est"] == "corre"])
-        self.b.memoria(600); sal = p.communicate(timeout=8)[0]
-        self.assertIn("El contenedor «tienda-backend-1» se ha parado", sal); self.assertIn("solo quedaban 600 MB libres", sal)
-        time.sleep(3); self.assertEqual([q for q in pedido if q[0] == "POST"], [["POST", f"/containers/{id_}/kill"]], "el que tiene un límite propio razonable no se toca")
-
-    def test_un_contenedor_protegido_no_se_para_ni_recien_llegado(self):
-        """Hasta que Docker no dice cómo se llama, puede ser de los protegidos."""
-        with open(f"{self.b.dir}/conf", "a") as f: f.write("proteger = tienda-db-1\n")
-        otro = "b" * 64; calla = f"{self.b.dir}/calla"; open(calla, "w").close(); para = lambda: [q for q in pedido if q[0] == "POST"]
-        pedido = self.docker_de_mentira({"a" * 64: ("tienda-db-1", 0, 3000), otro: ("tienda-cache-1", 0, 2000)}, lambda: os.path.exists(calla)); self.b.espera(lambda e: len(e["contenedores"]) == 2)
-        self.b.memoria(600); time.sleep(4); self.assertEqual(para(), [], "sin saber cuáles son, ninguno"); os.remove(calla)
-        self.b.espera(lambda _: para(), que="en cuanto lo sabe, para el que puede"); time.sleep(3); self.assertEqual(para(), [["POST", f"/containers/{otro}/kill"]])
-
-    def test_un_agente_lanza_a_otro(self):
-        casa = f"{self.b.dir}/casa"; os.makedirs(f"{casa}/.local/lib/blazt"); os.makedirs(f"{casa}/bin")
-        for n in ("blazt-sh", "bashenv.sh"): shutil.copy2(f"{RAIZ}/build/{n}", f"{casa}/.local/lib/blazt/{n}")
-        with open(f"{casa}/bin/codex", "w") as f: f.write(f"#!/bin/sh\necho yo $(cat /proc/self/cgroup)\nBASH_ENV={casa}/.local/lib/blazt/bashenv.sh /bin/bash -c 'echo orden $(cat /proc/self/cgroup); bash -c \"echo dentro \\$(cat /proc/self/cgroup)\"'\nexit 0\n")
-        with open(f"{casa}/orquesta.sh", "w") as f: f.write(f"{casa}/bin/codex exec hola\necho fin\n")
-        os.chmod(f"{casa}/bin/codex", 0o755)
-        for orden, yo in ((f"{casa}/bin/codex exec hola", r"/chats/aux-\d+"), (f"sh {casa}/orquesta.sh", r"/trabajos/(t-\w+-\d+)")):
-            s = self.b.lanza("--cli", "claude", "-c", orden, HOME=casa).communicate(timeout=6)[0]
-            m = re.search(r"^yo 0::\S*" + yo + r"\norden 0::\S*/trabajos/(t-\w+-\d+)\ndentro 0::\S*/trabajos/(t-\w+-\d+)\n", s); self.assertTrue(m, s)
-            g = m.groups(); self.assertEqual(g[-1], g[-2], "lo que lanza una orden es parte de ella"); self.assertEqual(len(set(g)), len(g) - 1, "la orden del agente anidado cuenta aparte")
-
-    def test_no_guarda_secretos(self):
-        a = self.b.lanza("--pesado", "--", "bash", "-c", "API_TOKEN=supersecreto123 sleep 5"); t = self.b.espera(lambda e: e["trabajos"])[0]
-        self.assertNotIn("supersecreto", json.dumps(self.b.estado())); self.assertIn("API_TOKEN=…", t["orden"]); os.killpg(a.pid, signal.SIGKILL)
-
-    def test_sin_sitio(self):
-        self.b.memoria(1700)
-        p = self.b.lanza("--pesado", "--mem", "2500", "--", "echo", "ejecutada", BLAZT_ESPERA_MAX="3"); s = p.communicate(timeout=8)[0]
-        self.assertEqual(p.returncode, 75); self.assertIn("NO se ha ejecutado", s); self.assertNotIn("ejecutada\n", s)
+    def test_blazt_run(self):
+        r = lambda *a: subprocess.Popen([BLAZT, "run", *a], env=self.b.env, cwd=self.b.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = r("--mem", "300", "--", "bash", "-c", "echo hola; exit 5"); self.assertEqual((p.communicate(timeout=20)[0], p.returncode), (b"hola\n", 5)); [self.b.lanza("node pesada.js 150 8") for _ in range(2)]; self.corre(2)
+        p = r("--", "echo", "luego"); s = p.communicate(timeout=30)[0].decode(); self.assertIn("EN COLA (puesto 1)", s); self.assertTrue(s.endswith("luego\n"), s); self.b.d.terminate(); self.b.d.wait(5); p = r("--", "echo", "solo"); self.assertEqual(p.communicate(timeout=20)[0], b"solo\n", "sin guardián, igual")
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2, warnings="ignore")
+if __name__ == "__main__": unittest.main(verbosity=2, warnings="ignore")
