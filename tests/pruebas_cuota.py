@@ -43,6 +43,15 @@ class Cuota(unittest.TestCase):
         self.assertEqual(cu.ventanas(dict(five_hour=dict(utilization=41.6, resets_at="2030-01-01T00:00:00+00:00"), seven_day=None, otra=3)), dict(cinco=[42, 1893456000]), "lo que la pantalla de uso no diga, no se inventa")
         cu.FUENTES.append(lambda: (AHORA + 50, dict(cinco=[8, a + 700]))); self.addCleanup(cu.FUENTES.pop); self.assertEqual(cu.mira()["cuentas"][DOS]["cinco"], [8, a + 700], "vale la lectura más nueva, venga de donde venga")
 
+    def test_donde_se_mira(self):
+        """En una carpeta ya aceptada: en las demás, y siempre en la personal, Claude Code pregunta antes y no se llega a ver la cuota."""
+        for d in ("una", "otra", "nueva"): os.makedirs(f"{CASA}/{d}")
+        abiertos = []; antes = ch.vivos; ch.vivos = lambda: [dict(cli=c, cwd=d) for c, d in abiertos]; self.addCleanup(setattr, ch, "vivos", antes)
+        def fia(*si): self.pon(".claude.json", json.dumps(dict(projects={w.nativa(d).replace("\\", "/"): dict(hasTrustDialogAccepted=d in si) for d in (CASA, f"{CASA}/nueva", f"{CASA}/borrada", f"{CASA}/una", f"{CASA}/otra")})))
+        self.assertEqual(cu.carpeta_de_fiar(), CASA, "sin ajustes, la personal"); abiertos[:] = [("codex", f"{CASA}/otra"), ("claude", CASA), ("claude", f"{CASA}/nueva")]
+        fia(); self.assertEqual(cu.carpeta_de_fiar(), CASA, "sin ninguna aceptada, la de un chat"); fia(CASA, f"{CASA}/borrada", f"{CASA}/una", f"{CASA}/otra"); self.assertEqual(cu.carpeta_de_fiar(), f"{CASA}/una", "ni la personal ni una que ya no existe")
+        abiertos.append(("claude", f"{CASA}/otra")); self.assertEqual(cu.carpeta_de_fiar(), f"{CASA}/otra", "mejor la de un chat abierto")
+
     def test_lo_que_se_lee(self):
         c = dict(cinco=[42, AHORA + 3000], semana=[16, AHORA + 90000]); self.assertEqual((cu.resumen(c), cu.resumen(c, "\n")), ("5 h al 42 % (↻ 50m), semana al 16 % (↻ 1d 1h 0m)", "5 h al 42 % (↻ 50m)\nsemana al 16 % (↻ 1d 1h 0m)")); self.assertEqual(cu.resumen({}), "sin datos de su cuota"); self.assertTrue(cu.libre({}))
         self.assertEqual([cu.falta(time.time() + x) for x in (0, 61, 5300, 5500, 4 * 86400 + 60)], ["0m", "2m", "1h 29m", "1h 32m", "4d 0h 1m"]); self.assertEqual(cu.porciento([100, AHORA - 1]), ("0 %", "")); self.assertEqual(cu.usada([100, AHORA - 1]), 0, "pasada su hora empieza de cero")
